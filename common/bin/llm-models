@@ -1,0 +1,195 @@
+#!/bin/bash
+# Report on local LLM models across Ollama, LM Studio, and HuggingFace cache.
+# Reads filesystem metadata (size, mtime, atime) to surface stale models.
+#
+# Usage:
+#   llm-models              # full report
+#   llm-models --stale 90   # highlight models not accessed in 90+ days
+#   llm-models --json       # machine-readable output
+
+set -euo pipefail
+
+STALE_DAYS=90
+JSON=false
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --stale) STALE_DAYS="$2"; shift 2 ;;
+    --json)  JSON=true; shift ;;
+    -h|--help)
+      echo "Usage: llm-models [--stale DAYS] [--json]"
+      echo "  --stale DAYS  Flag models not accessed in DAYS days (default: 90)"
+      echo "  --json        Output JSON instead of table"
+      exit 0 ;;
+    *) echo "Unknown option: $1"; exit 1 ;;
+  esac
+done
+
+DIM='\033[2m'
+BOLD='\033[1m'
+RED='\033[0;31m'
+YELLOW='\033[0;33m'
+GREEN='\033[0;32m'
+CYAN='\033[0;36m'
+RESET='\033[0m'
+
+stale_epoch=$(date -v-"${STALE_DAYS}d" +%s 2>/dev/null || date -d "${STALE_DAYS} days ago" +%s 2>/dev/null)
+
+format_size() {
+  local bytes=$1
+  if [ "$bytes" -ge 1073741824 ]; then
+    printf "%.1fG" "$(echo "$bytes / 1073741824" | bc -l)"
+  elif [ "$bytes" -ge 1048576 ]; then
+    printf "%dM" "$(( bytes / 1048576 ))"
+  elif [ "$bytes" -ge 1024 ]; then
+    printf "%dK" "$(( bytes / 1024 ))"
+  else
+    printf "%dB" "$bytes"
+  fi
+}
+
+days_ago() {
+  local ts=$1
+  local now
+  now=$(date +%s)
+  echo $(( (now - ts) / 86400 ))
+}
+
+json_entries=()
+total_bytes=0
+stale_bytes=0
+
+print_header() {
+  if [ "$JSON" = true ]; then return; fi
+  printf "\n${BOLD}%-10s  %-7s  %-10s  %-10s  %s${RESET}\n" "SOURCE" "SIZE" "MODIFIED" "ACCESSED" "MODEL"
+  printf "${DIM}%-10s  %-7s  %-10s  %-10s  %s${RESET}\n" "──────" "─────" "────────" "────────" "─────"
+}
+
+print_row() {
+  local source=$1 size_h=$2 mdate=$3 adate=$4 name=$5 size_bytes=$6 atime_epoch=$7
+
+  total_bytes=$((total_bytes + size_bytes))
+
+  local color="$RESET"
+  local stale_marker=""
+  if [ "$atime_epoch" -lt "$stale_epoch" ]; then
+    color="$YELLOW"
+    stale_marker=" ◆"
+    stale_bytes=$((stale_bytes + size_bytes))
+  fi
+
+  if [ "$JSON" = true ]; then
+    local days
+    days=$(days_ago "$atime_epoch")
+    json_entries+=("{\"source\":\"$source\",\"name\":\"$name\",\"size_bytes\":$size_bytes,\"modified\":\"$mdate\",\"accessed\":\"$adate\",\"days_since_access\":$days,\"stale\":$([ "$atime_epoch" -lt "$stale_epoch" ] && echo true || echo false)}")
+  else
+    printf "${color}%-10s  %-7s  %-10s  %-10s  %s%s${RESET}\n" "$source" "$size_h" "$mdate" "$adate" "$name" "$stale_marker"
+  fi
+}
+
+print_header
+
+# ── Ollama ────────────────────────────────────────────────────────────
+if command -v ollama &>/dev/null; then
+  while IFS= read -r line; do
+    name=$(echo "$line" | awk '{print $1}')
+    [ -z "$name" ] && continue
+    [ "$name" = "NAME" ] && continue
+
+    manifest_dir="$HOME/.ollama/models/manifests/registry.ollama.ai/library"
+    model_base=$(echo "$name" | cut -d: -f1)
+    model_tag=$(echo "$name" | cut -d: -f2)
+    manifest_file="$manifest_dir/$model_base/$model_tag"
+
+    if [ -f "$manifest_file" ]; then
+      mdate=$(stat -f "%Sm" -t "%Y-%m-%d" "$manifest_file" 2>/dev/null)
+      adate=$(stat -f "%Sa" -t "%Y-%m-%d" "$manifest_file" 2>/dev/null)
+      atime_epoch=$(stat -f "%a" "$manifest_file" 2>/dev/null)
+    else
+      mdate="?"
+      adate="?"
+      atime_epoch=$(date +%s)
+    fi
+
+    # Get size from ollama list output
+    size_str=$(echo "$line" | awk '{print $3 $4}')
+    size_gb=$(echo "$line" | awk '{print $3}')
+    size_unit=$(echo "$line" | awk '{print $4}')
+    if [ "$size_unit" = "GB" ]; then
+      size_bytes=$(echo "$size_gb * 1073741824" | bc | cut -d. -f1)
+    elif [ "$size_unit" = "MB" ]; then
+      size_bytes=$(echo "$size_gb * 1048576" | bc | cut -d. -f1)
+    else
+      size_bytes=0
+    fi
+    size_h=$(format_size "$size_bytes")
+
+    print_row "ollama" "$size_h" "$mdate" "$adate" "$name" "$size_bytes" "${atime_epoch:-0}"
+  done < <(ollama list 2>/dev/null)
+fi
+
+# ── LM Studio (grouped by model directory) ───────────────────────────
+LMSTUDIO_DIR="$HOME/.lmstudio/models"
+if [ -d "$LMSTUDIO_DIR" ]; then
+  # Group files by their parent model directory
+  find "$LMSTUDIO_DIR" -type f \( -name "*.gguf" -o -name "*.safetensors" -o -name "*.bin" -o -name "*.pt" \) -size +100M 2>/dev/null \
+    | sed "s|$LMSTUDIO_DIR/||" \
+    | awk -F/ '{OFS="/"; NF--; print}' \
+    | sort -u > /tmp/llm-models-lmstudio-$$
+  while read -r model_rel; do
+      model_abs="$LMSTUDIO_DIR/$model_rel"
+      size_bytes=$(du -sk "$model_abs" 2>/dev/null | awk '{print $1 * 1024}')
+      [ "${size_bytes:-0}" -lt 104857600 ] && continue
+
+      latest_mtime=0; latest_atime=0
+      while IFS= read -r f; do
+        mt=$(stat -f "%m" "$f" 2>/dev/null || echo 0)
+        at=$(stat -f "%a" "$f" 2>/dev/null || echo 0)
+        [ "$mt" -gt "$latest_mtime" ] && latest_mtime=$mt
+        [ "$at" -gt "$latest_atime" ] && latest_atime=$at
+      done < <(find "$model_abs" -type f \( -name "*.gguf" -o -name "*.safetensors" -o -name "*.bin" -o -name "*.pt" \) -size +100M 2>/dev/null)
+
+      mdate=$(date -r "$latest_mtime" "+%Y-%m-%d" 2>/dev/null)
+      adate=$(date -r "$latest_atime" "+%Y-%m-%d" 2>/dev/null)
+      size_h=$(format_size "$size_bytes")
+
+      print_row "lmstudio" "$size_h" "$mdate" "$adate" "$model_rel" "$size_bytes" "$latest_atime"
+    done < /tmp/llm-models-lmstudio-$$
+  rm -f /tmp/llm-models-lmstudio-$$
+fi
+
+# ── HuggingFace cache ────────────────────────────────────────────────
+HF_DIR="$HOME/.cache/huggingface/hub"
+if [ -d "$HF_DIR" ]; then
+  for model_dir in "$HF_DIR"/models--*; do
+    [ ! -d "$model_dir" ] && continue
+    name=$(basename "$model_dir" | sed 's/^models--//; s/--/\//g')
+
+    size_bytes=$(du -sk "$model_dir" 2>/dev/null | awk '{print $1 * 1024}')
+    [ "${size_bytes:-0}" -lt 1048576 ] && continue  # < 1MB, skip metadata-only
+
+    mdate=$(stat -f "%Sm" -t "%Y-%m-%d" "$model_dir" 2>/dev/null)
+    # Use most recent atime of any file in the dir
+    latest_atime=$(find "$model_dir" -type f -exec stat -f "%a" {} \; 2>/dev/null | sort -n | tail -1)
+    adate=$(date -r "${latest_atime:-0}" "+%Y-%m-%d" 2>/dev/null)
+    size_h=$(format_size "$size_bytes")
+
+    print_row "huggingface" "$size_h" "$mdate" "$adate" "$name" "$size_bytes" "${latest_atime:-0}"
+  done
+fi
+
+# ── Summary ───────────────────────────────────────────────────────────
+if [ "$JSON" = true ]; then
+  printf '{"stale_days":%d,"total_bytes":%d,"stale_bytes":%d,"models":[%s]}\n' \
+    "$STALE_DAYS" "$total_bytes" "$stale_bytes" \
+    "$(IFS=,; echo "${json_entries[*]}")"
+else
+  echo ""
+  total_h=$(format_size "$total_bytes")
+  stale_h=$(format_size "$stale_bytes")
+  printf "${BOLD}Total: %s across all sources${RESET}" "$total_h"
+  if [ "$stale_bytes" -gt 0 ]; then
+    printf " ${YELLOW}(%s stale — not accessed in %d+ days ◆)${RESET}" "$stale_h" "$STALE_DAYS"
+  fi
+  echo ""
+fi
