@@ -9,8 +9,9 @@ script_path = File.expand_path('dependabot_manage', __dir__)
 eval(File.read(script_path), binding, script_path)
 
 RSpec.describe DependabotManager do
-  let(:manager) { DependabotManager.new }
+  let(:manager) { described_class.new }
 
+  # rubocop:disable Style/NumericPredicate
   describe 'version comparison' do
     it 'correctly compares semantic versions' do
       expect(manager.send(:compare_versions, '3.4.2', '3.4.1')).to be > 0
@@ -28,6 +29,7 @@ RSpec.describe DependabotManager do
       expect(manager.send(:compare_versions, '1.0.0.rc1', '1.0.0.beta')).to be > 0
     end
   end
+  # rubocop:enable Style/NumericPredicate
 
   describe 'package name extraction' do
     it 'extracts package name from bump PR titles' do
@@ -89,9 +91,9 @@ RSpec.describe DependabotManager do
   describe 'npm version extraction' do
     let(:package_lock_content) do
       {
-        "packages" => {
-          "node_modules/axios" => { "version" => "1.12.2" },
-          "node_modules/core-js" => { "version" => "3.46.0" }
+        'packages' => {
+          'node_modules/axios' => { 'version' => '1.12.2' },
+          'node_modules/core-js' => { 'version' => '3.46.0' }
         }
       }.to_json
     end
@@ -119,6 +121,31 @@ RSpec.describe DependabotManager do
       YARN
     end
 
+    # Real yarn.lock key shapes that the original single-regex parser could not read.
+    let(:tricky_yarn_lock) do
+      <<~YARN
+        "@babel/core@^7.18.9", "@babel/core@^7.23.9", "@babel/core@^7.27.4":
+          version "7.29.7"
+          resolved "..."
+
+        "@types/validator@^13.7.17":
+          version "13.15.3"
+          resolved "..."
+
+        js-yaml@4.1.0, js-yaml@^4.1.0:
+          version "4.1.0"
+          resolved "..."
+
+        js-yaml@^3.13.1:
+          version "3.14.1"
+          resolved "..."
+
+        js-yaml-loader@^1.2.2:
+          version "1.2.2"
+          resolved "..."
+      YARN
+    end
+
     it 'extracts yarn package version from yarn.lock' do
       expect(manager.send(:extract_yarn_version, yarn_lock_content, 'axios')).to eq '1.12.2'
       expect(manager.send(:extract_yarn_version, yarn_lock_content, 'core-js')).to eq '3.46.0'
@@ -126,6 +153,82 @@ RSpec.describe DependabotManager do
 
     it 'returns nil for missing packages' do
       expect(manager.send(:extract_yarn_version, yarn_lock_content, 'nonexistent')).to be_nil
+    end
+
+    it 'reads scoped packages whose key lists several quoted specs' do
+      expect(manager.send(:extract_yarn_version, tricky_yarn_lock, '@babel/core')).to eq '7.29.7'
+    end
+
+    it 'reads a single quoted scoped spec' do
+      expect(manager.send(:extract_yarn_version, tricky_yarn_lock, '@types/validator')).to eq '13.15.3'
+    end
+
+    it 'collects every resolved version when a package appears more than once' do
+      expect(manager.send(:extract_all_yarn_versions, tricky_yarn_lock, 'js-yaml'))
+        .to match_array(%w[4.1.0 3.14.1])
+    end
+
+    it 'does not confuse a package with one that shares its prefix' do
+      expect(manager.send(:extract_all_yarn_versions, tricky_yarn_lock, 'js-yaml'))
+        .not_to include('1.2.2')
+      expect(manager.send(:extract_all_yarn_versions, tricky_yarn_lock, 'js-yaml-loader')).to eq ['1.2.2']
+    end
+  end
+
+  describe 'deciding whether a PR is already in the base branch' do
+    # base = origin/master, head = the dependabot branch.
+    def covered?(base, head)
+      manager.send(:versions_already_covered?, base, head)
+    end
+
+    it 'treats an identical single version as already merged' do
+      expect(covered?(%w[8.21.0], %w[8.21.0])).to be true
+    end
+
+    it 'treats a base that is ahead of the PR as already merged' do
+      # @babel/core: master at 7.29.7, PR proposes 7.29.6 — merging would regress.
+      expect(covered?(%w[7.29.7], %w[7.29.6])).to be true
+    end
+
+    it 'treats a package absent from base as obsolete' do
+      # node-forge was dropped from yarn.lock entirely.
+      expect(covered?([], %w[1.3.2])).to be true
+    end
+
+    it 'does not call a PR merged when it adds a new version alongside existing ones' do
+      # js-yaml: master has 4.1.0 + 3.14.1; the PR adds 4.3.0 for the ^4.1.0 range.
+      expect(covered?(%w[4.1.0 3.14.1], %w[4.1.0 3.14.1 4.3.0])).to be false
+    end
+
+    it 'compares within a major line rather than against the highest version overall' do
+      # A 1.x bump must not be masked by an unrelated 2.x entry sitting in the lockfile.
+      expect(covered?(%w[1.0.0 2.0.0], %w[1.5.0 2.0.0])).to be false
+      expect(covered?(%w[1.5.0 2.0.0], %w[1.5.0 2.0.0])).to be true
+    end
+
+    it 'is not merged when the head resolves nothing' do
+      expect(covered?(%w[1.0.0], [])).to be false
+    end
+  end
+
+  describe 'gem version extraction with platform variants' do
+    let(:multi_platform_gemfile) do
+      <<~GEMFILE
+        GEM
+          specs:
+            nokogiri (1.19.3-x86_64-linux-gnu)
+            nokogiri (1.19.3)
+            racc (~> 1.4)
+      GEMFILE
+    end
+
+    it 'ignores platform-suffixed entries in favour of the plain version' do
+      expect(manager.send(:extract_gem_version, multi_platform_gemfile, 'nokogiri')).to eq '1.19.3'
+    end
+
+    it 'returns only comparable versions' do
+      versions = manager.send(:extract_all_gem_versions, multi_platform_gemfile, 'nokogiri')
+      expect(versions).to all(satisfy { |v| Gem::Version.correct?(v) })
     end
   end
 
@@ -159,8 +262,8 @@ RSpec.describe DependabotManager do
 
     it 'normalizes field order in cache keys' do
       # Fields in different order should produce same normalized key
-      key1 = '123_' + 'title,mergeable'.split(',').sort.join(',')
-      key2 = '123_' + 'mergeable,title'.split(',').sort.join(',')
+      key1 = "123_#{'title,mergeable'.split(',').sort.join(',')}"
+      key2 = "123_#{'mergeable,title'.split(',').sort.join(',')}"
 
       expect(key1).to eq(key2)
     end
@@ -205,7 +308,7 @@ RSpec.describe DependabotManager do
 
       displays = pr_items.map do |item|
         pr_label = "PR ##{item[:number]}: #{item[:title]}"
-        padding = " " * (arrow_column - pr_label.length)
+        padding = ' ' * (arrow_column - pr_label.length)
         "#{pr_label}#{padding}→ Close (#{item[:reason]})"
       end
 

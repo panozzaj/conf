@@ -395,16 +395,16 @@ class DependabotManager
     # Fetch the latest from origin
     `git fetch origin #{base_branch} #{head_branch} 2>/dev/null`
 
-    # Check if the package version in base >= version in PR branch
+    # A lockfile can resolve the same package at several versions at once, so
+    # compare the full sets rather than whichever entry happens to appear first.
     lockfiles.all? do |lockfile|
-      base_version = extract_version_from_lockfile(lockfile, package_name, "origin/#{base_branch}")
-      head_version = extract_version_from_lockfile(lockfile, package_name, "origin/#{head_branch}")
+      base_versions = extract_versions_from_lockfile(lockfile, package_name, "origin/#{base_branch}")
+      head_versions = extract_versions_from_lockfile(lockfile, package_name, "origin/#{head_branch}")
 
-      # If we can't extract versions, assume not merged
-      next false unless base_version && head_version
+      # nil means we could not read the lockfile at all — say nothing rather than guess
+      next false unless base_versions && head_versions
 
-      # Compare versions
-      compare_versions(base_version, head_version) >= 0
+      versions_already_covered?(base_versions, head_versions)
     end
   rescue => e
     puts "    ⚠️  Warning: Could not check merge status (#{e.message})"
@@ -419,26 +419,51 @@ class DependabotManager
     end
   end
 
-  def extract_version_from_lockfile(lockfile, package_name, git_ref)
+  # Returns the head PR's versions as already present in base. An empty base set
+  # means the package is gone from the base branch, which makes the PR obsolete
+  # too. Comparison happens within a major line so that a 1.x bump is not masked
+  # by an unrelated 2.x entry sitting in the same lockfile.
+  def versions_already_covered?(base_versions, head_versions)
+    return false if head_versions.empty?
+    return true if base_versions.empty?
+
+    head_versions.all? do |head_version|
+      same_line = base_versions.select { |v| major_line(v) == major_line(head_version) }
+      same_line.any? { |v| compare_versions(v, head_version) >= 0 }
+    end
+  end
+
+  def major_line(version)
+    Gem::Version.new(version).segments.first
+  rescue ArgumentError
+    version.to_s[/\A\d+/]
+  end
+
+  # nil = lockfile unreadable; [] = readable but package absent
+  def extract_versions_from_lockfile(lockfile, package_name, git_ref)
     content = `git show #{git_ref}:#{lockfile} 2>/dev/null`
     return nil if $?.exitstatus != 0
 
     if lockfile.end_with?('Gemfile.lock')
-      extract_gem_version(content, package_name)
+      extract_all_gem_versions(content, package_name)
     elsif lockfile.end_with?('package-lock.json')
-      extract_npm_version(content, package_name)
+      Array(extract_npm_version(content, package_name))
     elsif lockfile.end_with?('yarn.lock')
-      extract_yarn_version(content, package_name)
-    else
-      nil
+      extract_all_yarn_versions(content, package_name)
     end
   end
 
+  def extract_all_gem_versions(content, gem_name)
+    # "    nokogiri (1.19.3)" and its platform twin "    nokogiri (1.19.3-x86_64-linux-gnu)".
+    # Keep only entries Gem::Version can actually compare.
+    content.scan(/^\s{4}#{Regexp.escape(gem_name)}\s+\(([^)]+)\)/)
+           .flatten
+           .select { |v| Gem::Version.correct?(v) }
+           .uniq
+  end
+
   def extract_gem_version(content, gem_name)
-    # Look for "  gem_name (version)" in the specs section
-    if content =~ /^\s{4}#{Regexp.escape(gem_name)}\s+\(([^\)]+)\)/
-      $1
-    end
+    extract_all_gem_versions(content, gem_name).max_by { |v| Gem::Version.new(v) }
   end
 
   def extract_npm_version(content, package_name)
@@ -451,13 +476,40 @@ class DependabotManager
     nil
   end
 
-  def extract_yarn_version(content, package_name)
-    # Look for "package-name@version:" pattern
-    if content =~ /^"?#{Regexp.escape(package_name)}@[^"]*"?:\s+version\s+"([^"]+)"/m
-      $1
-    elsif content =~ /^#{Regexp.escape(package_name)}@[^:]+:\s+version\s+"([^"]+)"/m
-      $1
+  # yarn.lock keys list every spec that resolved to one version, quoted when
+  # scoped and comma-separated when several ranges collapsed together:
+  #   "@babel/core@^7.18.9", "@babel/core@^7.23.9":
+  #   js-yaml@4.1.0, js-yaml@^4.1.0:
+  # A single regex over the whole file reads only the first block, so walk the
+  # entries instead and collect every version the package resolves to.
+  def extract_all_yarn_versions(content, package_name)
+    versions = []
+    current_key = nil
+
+    content.each_line do |line|
+      if line =~ /\A\S.*:\s*$/
+        current_key = line.strip.chomp(':')
+      elsif current_key && line =~ /\A\s+version\s+"([^"]+)"/
+        versions << $1 if yarn_key_matches?(current_key, package_name)
+        current_key = nil
+      end
     end
+
+    versions.uniq
+  end
+
+  def yarn_key_matches?(key, package_name)
+    key.split(',').any? do |spec|
+      spec = spec.strip.delete('"')
+      separator = spec.rindex('@')
+      next false unless separator && separator > 0
+
+      spec[0...separator] == package_name
+    end
+  end
+
+  def extract_yarn_version(content, package_name)
+    extract_all_yarn_versions(content, package_name).max_by { |v| Gem::Version.correct?(v) ? Gem::Version.new(v) : Gem::Version.new('0') }
   end
 
   def compare_versions(v1, v2)
