@@ -1,0 +1,169 @@
+#!/bin/bash
+# Daily system-level disk cleanup for caches, stale downloads, and build artifacts.
+# Designed to run via launchd (daily at 4 AM). Safe to run anytime.
+#
+# Complements cleanup-claude-cache (Claude Code), cleanup-docker (Docker),
+# and dev-cleanup (Rails/dev project caches).
+#
+# What it cleans:
+#   - promptfoo.db if > 500 MB
+#   - Xcode DerivedData older than 14 days
+#   - Stale caches (Google Chrome, Ollama updates, node-gyp, TypeScript,
+#     dotslash, go-build, CocoaPods, pnpm)
+#   - Docker installer staging area
+#   - Gradle caches older than 30 days
+#   - .dmg files in ~/Downloads older than 7 days (ejects mounted ones first)
+#   - Homebrew downloads (aggressive prune)
+#
+# Sends a macOS notification with disk space remaining and amount cleaned.
+
+set -euo pipefail
+
+# launchd has a minimal PATH — add common tool locations
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+LOG_PREFIX="[cleanup-disk]"
+log() { echo "$LOG_PREFIX $(date '+%Y-%m-%d %H:%M:%S') $*"; }
+
+format_kb() {
+  local kb=$1
+  if [ "$kb" -ge 1048576 ]; then
+    printf "%.1fG" "$(echo "$kb / 1048576" | bc -l)"
+  elif [ "$kb" -ge 1024 ]; then
+    echo "$(( kb / 1024 ))M"
+  else
+    echo "${kb}K"
+  fi
+}
+
+total_freed_kb=0
+
+clean_dir() {
+  local label="$1" dir="$2"
+  [ ! -d "$dir" ] && return
+
+  local size_kb
+  size_kb=$(du -sk "$dir" 2>/dev/null | awk '{print $1}')
+  [ "${size_kb:-0}" -eq 0 ] && return
+
+  # Delete contents, not the dir itself — tolerates locked files (e.g. Chrome running)
+  find "$dir" -mindepth 1 -delete 2>/dev/null || true
+  local after_kb
+  after_kb=$(du -sk "$dir" 2>/dev/null | awk '{print $1}')
+  local freed_kb=$(( size_kb - ${after_kb:-0} ))
+  if [ "$freed_kb" -gt 0 ]; then
+    total_freed_kb=$((total_freed_kb + freed_kb))
+    log "Cleared $label ($(format_kb "$freed_kb"))"
+  fi
+}
+
+clean_stale() {
+  local label="$1" dir="$2" days="$3"
+  [ ! -d "$dir" ] && return
+
+  local stale
+  stale=$(find "$dir" -mindepth 1 -maxdepth 1 -mtime +"$days" 2>/dev/null)
+  [ -z "$stale" ] && return
+
+  local size_kb
+  size_kb=$(echo "$stale" | xargs du -sk 2>/dev/null | awk '{s+=$1} END{print s+0}')
+  [ "${size_kb:-0}" -eq 0 ] && return
+
+  echo "$stale" | xargs rm -rf 2>/dev/null
+  total_freed_kb=$((total_freed_kb + size_kb))
+  log "Pruned stale $label ($(format_kb "$size_kb"), >${days}d)"
+}
+
+log "Starting cleanup"
+
+# Record starting disk space
+start_avail_kb=$(df -k / | awk 'NR==2{print $4}')
+
+# ── promptfoo database ──────────────────────────────────────────────
+PROMPTFOO_DB="$HOME/.promptfoo/promptfoo.db"
+if [ -f "$PROMPTFOO_DB" ]; then
+  size_kb=$(du -sk "$PROMPTFOO_DB" 2>/dev/null | awk '{print $1}')
+  if [ "${size_kb:-0}" -gt 524288 ]; then  # > 500 MB
+    rm -f "$PROMPTFOO_DB"
+    total_freed_kb=$((total_freed_kb + size_kb))
+    log "Deleted promptfoo.db ($(format_kb "$size_kb"))"
+  fi
+fi
+
+# ── Xcode DerivedData ──────────────────────────────────────────────
+clean_stale "Xcode DerivedData" "$HOME/Library/Developer/Xcode/DerivedData" 14
+
+# ── Stale caches ───────────────────────────────────────────────────
+clean_dir "Google Chrome update cache"  "$HOME/Library/Caches/Google"
+clean_dir "Ollama update cache"         "$HOME/Library/Caches/com.electron.ollama.ShipIt"
+clean_dir "node-gyp cache"             "$HOME/Library/Caches/node-gyp"
+clean_dir "TypeScript cache"           "$HOME/Library/Caches/typescript"
+clean_dir "dotslash cache"             "$HOME/Library/Caches/dotslash"
+clean_dir "go-build cache"            "$HOME/Library/Caches/go-build"
+clean_dir "CocoaPods cache"           "$HOME/Library/Caches/CocoaPods"
+
+# ── Docker installer staging ──────────────────────────────────────
+clean_dir "Docker installer staging" "$HOME/Library/Application Support/com.docker.install"
+
+# ── Gradle caches ─────────────────────────────────────────────────
+clean_stale "Gradle caches" "$HOME/.gradle/caches" 30
+
+# ── Downloads .dmg files older than 7 days ────────────────────────
+DMG_DIR="$HOME/Downloads"
+if [ -d "$DMG_DIR" ]; then
+  dmg_freed_kb=0
+  while IFS= read -r dmg; do
+    [ -z "$dmg" ] && continue
+    dmg_size_kb=$(du -sk "$dmg" 2>/dev/null | awk '{print $1}')
+
+    # Eject if mounted (match by image-path)
+    mount_dev=$(hdiutil info 2>/dev/null | grep -B10 "$dmg" | grep '/dev/disk' | awk '{print $1}' | head -1 || true)
+    if [ -n "$mount_dev" ]; then
+      hdiutil detach "$mount_dev" -quiet 2>/dev/null || true
+      log "Ejected mounted DMG: $(basename "$dmg")"
+    fi
+
+    rm -f "$dmg"
+    dmg_freed_kb=$((dmg_freed_kb + ${dmg_size_kb:-0}))
+  done < <(find "$DMG_DIR" -maxdepth 1 -name "*.dmg" -mtime +7 2>/dev/null)
+
+  if [ "$dmg_freed_kb" -gt 0 ]; then
+    total_freed_kb=$((total_freed_kb + dmg_freed_kb))
+    log "Deleted old .dmg files from Downloads ($(format_kb "$dmg_freed_kb"))"
+  fi
+fi
+
+# ── Homebrew aggressive prune ─────────────────────────────────────
+if command -v brew &>/dev/null; then
+  brew_before_kb=$(du -sk "$(brew --cache)" 2>/dev/null | awk '{print $1}')
+  brew cleanup --prune=all >/dev/null 2>&1 || true
+  brew_after_kb=$(du -sk "$(brew --cache)" 2>/dev/null | awk '{print $1}')
+  brew_freed_kb=$(( ${brew_before_kb:-0} - ${brew_after_kb:-0} ))
+  if [ "$brew_freed_kb" -gt 0 ]; then
+    total_freed_kb=$((total_freed_kb + brew_freed_kb))
+    log "Homebrew prune ($(format_kb "$brew_freed_kb"))"
+  fi
+fi
+
+# ── Summary + notification ────────────────────────────────────────
+end_avail_kb=$(df -k / | awk 'NR==2{print $4}')
+actual_freed_kb=$((end_avail_kb - start_avail_kb))
+# Use the larger of tracked vs actual (APFS compression can skew either way)
+if [ "$actual_freed_kb" -gt "$total_freed_kb" ]; then
+  total_freed_kb=$actual_freed_kb
+fi
+
+avail_human=$(format_kb "$end_avail_kb")
+freed_human=$(format_kb "$total_freed_kb")
+
+log "Done — freed $(format_kb "$total_freed_kb"), $(format_kb "$end_avail_kb") available"
+
+if command -v terminal-notifier &>/dev/null; then
+  pct_used=$(df -k / | awk 'NR==2{printf "%.0f", $3/($3+$4)*100}')
+  terminal-notifier \
+    -title "Disk Cleanup" \
+    -message "Freed ${freed_human} | ${avail_human} free (${pct_used}% used)" \
+    -group "cleanup-disk" \
+    -sound default \
+    2>/dev/null || true
+fi
