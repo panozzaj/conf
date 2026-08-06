@@ -100,3 +100,5 @@
 	autosquash = true
 [safe]
 	directory = /Users/anthony/Documents/dev/woven/code/apply-yourself
+[credential "https://git.heroku.com"]
+	helper = !heroku git:credentials
