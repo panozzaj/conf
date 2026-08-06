@@ -1327,6 +1327,7 @@ function CLR {
 }
 # Intentionally overrides CLAUDE binary with permissions-skipping version
 alias CLAUDE='claude --dangerously-skip-permissions'
+export ANTHROPIC_CUSTOM_MODEL_OPTION="claude-opus-4-6[1m]"
 
 function gcob_gh_issue {
   if [[ -z "$1" ]]; then
