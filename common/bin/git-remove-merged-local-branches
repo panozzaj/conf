@@ -14,6 +14,103 @@ fi
 git fetch > /dev/null
 git checkout $main_branch > /dev/null 2>&1
 
+# --- Stale worktree cleanup ---
+# Find worktrees whose branch is fully on main (merged, squash-merged, or rebase-merged)
+repo_root=$(git rev-parse --show-toplevel)
+clean_worktrees=""
+dirty_worktrees=""
+while IFS= read -r line; do
+  case "$line" in
+    "worktree "*)
+      wt_dir="${line#worktree }"
+      ;;
+    "branch "*)
+      wt_branch="${line#branch refs/heads/}"
+      if [ "$wt_branch" != "$main_branch" ] && [ -d "$wt_dir" ]; then
+        is_stale=""
+        if git merge-base --is-ancestor "$wt_branch" "$main_branch" 2>/dev/null; then
+          is_stale="merged"
+        elif [ -z "$(git log $main_branch..$wt_branch --oneline)" ]; then
+          is_stale="no unique commits"
+        elif ! git cherry $main_branch "$wt_branch" 2>/dev/null | grep -q '^+'; then
+          is_stale="rebase-merged"
+        fi
+        if [ -n "$is_stale" ]; then
+          wt_size=$(du -sh "$wt_dir" 2>/dev/null | cut -f1)
+          is_dirty=""
+          cd "$wt_dir"
+          if ! git diff --quiet 2>/dev/null || ! git diff --cached --quiet 2>/dev/null; then
+            is_dirty="yes"
+          elif [ -n "$(git ls-files --others --exclude-standard 2>/dev/null | head -1)" ]; then
+            is_dirty="yes"
+          fi
+          cd - > /dev/null
+          entry="$wt_dir|$wt_branch|$is_stale|$wt_size"
+          if [ -n "$is_dirty" ]; then
+            dirty_worktrees="$dirty_worktrees$entry
+"
+          else
+            clean_worktrees="$clean_worktrees$entry
+"
+          fi
+        fi
+      fi
+      ;;
+  esac
+done < <(git worktree list --porcelain)
+
+# Remove trailing newlines
+clean_worktrees=$(echo "$clean_worktrees" | grep -v '^$')
+dirty_worktrees=$(echo "$dirty_worktrees" | grep -v '^$')
+
+if [ -n "$clean_worktrees" ] || [ -n "$dirty_worktrees" ]; then
+  echo "=== Stale worktrees (branch already on $main_branch) ==="
+  echo ""
+
+  if [ -n "$clean_worktrees" ]; then
+    echo "Clean (safe to remove):"
+    echo "$clean_worktrees" | while IFS='|' read -r dir branch merge_type size; do
+      rel_dir="${dir#$repo_root/}"
+      printf "  %-50s (%s) %s\n" "$rel_dir" "$merge_type" "$size"
+    done
+    echo ""
+  fi
+
+  if [ -n "$dirty_worktrees" ]; then
+    echo "Dirty (have uncommitted changes — inspect manually):"
+    echo "$dirty_worktrees" | while IFS='|' read -r dir branch merge_type size; do
+      rel_dir="${dir#$repo_root/}"
+      printf "  %-50s (%s) %s\n" "$rel_dir" "$merge_type" "$size"
+      cd "$dir"
+      git status --short | sed 's/^/    /'
+      cd - > /dev/null
+    done
+    echo ""
+  fi
+
+  if [ -n "$clean_worktrees" ]; then
+    while true; do
+      read -p "Remove clean stale worktrees? [yN] " yn
+      case $yn in
+        [Yy]* )
+          echo "$clean_worktrees" | while IFS='|' read -r dir branch merge_type size; do
+            if git worktree remove "$dir" 2>/dev/null; then
+              echo "  Removed $dir"
+            else
+              echo "  ERROR: Failed to remove $dir"
+            fi
+          done
+          echo ""
+          break;;
+        * )
+          echo "Skipping worktree cleanup"
+          echo ""
+          break;;
+      esac
+    done
+  fi
+fi
+
 # Find traditionally merged branches
 merged_branches=$(
   git branch --merged $main_branch | \
