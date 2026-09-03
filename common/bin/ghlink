@@ -1,0 +1,35 @@
+#!/bin/bash
+
+set -e
+
+if [ $# -eq 0 ]; then
+  echo "Usage: ghlink <commit-hash> [commit-hash ...]"
+  exit 1
+fi
+
+repo_url=$(gh repo view --json url -q .url 2>/dev/null) || {
+  echo "Not a GitHub repo or gh CLI not authenticated." >&2
+  exit 1
+}
+
+yellow='\033[33m'
+reset='\033[0m'
+first=true
+
+for ref in "$@"; do
+  full_hash=$(git rev-parse "$ref" 2>/dev/null) || {
+    echo "Unknown revision: $ref" >&2
+    continue
+  }
+
+  if [ "$first" = true ]; then
+    first=false
+  else
+    echo "---"
+    echo
+  fi
+
+  git log -1 --color=always "$full_hash"
+  echo
+  echo -e "${yellow}$repo_url/commit/$full_hash${reset}"
+done
