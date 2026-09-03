@@ -35,9 +35,22 @@ potentially_merged_branches=$(
     done
 )
 
-# Combine both lists and remove duplicates, filter out any invalid branch names
+# Find branches that were rebase-merged (same patches, different SHAs)
+# git cherry outputs '+' for commits not on upstream, '-' for ones already there
+cherry_merged_branches=$(
+  git for-each-ref --format='%(refname:short)' refs/heads/ | \
+    egrep -v "^($main_branch|production|staging|qa|ci)$" | \
+    while read branch; do
+      if [ -n "$(git log $main_branch..$branch --oneline)" ] && \
+         ! git cherry $main_branch $branch 2>/dev/null | grep -q '^+'; then
+        echo "$branch"
+      fi
+    done
+)
+
+# Combine all lists and remove duplicates, filter out any invalid branch names
 all_candidates=$(
-  (echo "$merged_branches"; echo "$potentially_merged_branches") | \
+  (echo "$merged_branches"; echo "$potentially_merged_branches"; echo "$cherry_merged_branches") | \
     sort | uniq | grep -v '^$' | grep -v '^[+*]'
 )
 
@@ -65,6 +78,7 @@ else
   # Create arrays to track which branches are merged vs squash-merged
   merged_list=$(echo "$merged_branches" | sort | uniq | grep -v '^$')
   potentially_merged_list=$(echo "$potentially_merged_branches" | sort | uniq | grep -v '^$')
+  cherry_merged_list=$(echo "$cherry_merged_branches" | sort | uniq | grep -v '^$')
 
   echo "$branches_to_remove" | while read branch; do
     if [ -n "$branch" ]; then
@@ -81,6 +95,8 @@ else
         echo " (merged)"
       elif echo "$potentially_merged_list" | grep -q "^$branch$"; then
         echo " (no unique commits vs $main_branch)"
+      elif echo "$cherry_merged_list" | grep -q "^$branch$"; then
+        echo " (rebase-merged)"
       fi
     fi
   done
@@ -143,6 +159,14 @@ $branch"
                       else
                         echo "ERROR: Failed to delete $branch (unknown reason)"
                       fi
+                      failed_count=$((failed_count + 1))
+                    fi
+                  elif ! git cherry $main_branch $branch 2>/dev/null | grep -q '^+'; then
+                    echo "Force deleting $branch (rebase-merged)"
+                    if git branch -D "$branch" 2>/dev/null; then
+                      deleted_count=$((deleted_count + 1))
+                    else
+                      echo "ERROR: Failed to delete $branch"
                       failed_count=$((failed_count + 1))
                     fi
                   else
