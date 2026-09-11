@@ -577,13 +577,26 @@ alias psr="powify server stop; powify server start"
 DISABLE_SENTRY=1
 alias hr="heroku whoami && heroku run"
 function hrc {
-  # If an argument is provided and it doesn't contain a dash or underscore,
-  # use --remote= format for git remote name
-  if [[ -n "$1" ]] && [[ ! "$1" =~ [-_] ]]; then
-    heroku whoami && heroku run rails console "--remote=$1"
+  local args=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -r)
+        shift
+        case "$1" in
+          p) args+=(-r production) ;;
+          s) args+=(-r staging) ;;
+          *) args+=(-r "$1") ;;
+        esac
+        ;;
+      *) args+=("$1") ;;
+    esac
+    shift
+  done
+
+  if [[ ${#args[@]} -eq 1 ]] && [[ ! "${args[1]}" =~ [-_] ]]; then
+    heroku whoami && heroku run rails console "--remote=${args[1]}"
   else
-    # Otherwise, pass all arguments as-is
-    heroku whoami && heroku run rails console "$@"
+    heroku whoami && heroku run rails console "${args[@]}"
   fi
 }
 alias hrrc="heroku whoami && heroku run rails console"
