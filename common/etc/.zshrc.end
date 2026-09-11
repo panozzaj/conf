@@ -1,4 +1,10 @@
-alias e="$EDITOR"
+function e() {
+  local args=()
+  for arg in "$@"; do
+    args+=("${arg%.}")
+  done
+  $EDITOR "${args[@]}"
+}
 alias e.="$EDITOR ."
 source $conf/common/open_source/zummoner/zummoner.zsh
 
