@@ -1,0 +1,271 @@
+#!/usr/bin/env node
+// rn_versions — where is this project on the React Native release timeline?
+//
+// Sibling of ruby_versions / rails_versions: for every RN series from your
+// current one forward it lists the releases with dates, the support / EOL
+// dates from endoflife.date, the React each series pairs with, the Android
+// targetSdk the series' template uses, and marks where you are.
+//
+//   rn_versions              # from inside an RN project (monorepo roots work too)
+//   rn_versions -a           # every release in each series (no truncation)
+//   rn_versions -A           # every series ever, not just from yours forward
+//   rn_versions --refresh    # ignore the 6h cache in ~/.cache/rn_versions
+//
+// Data: endoflife.date/api/react-native.json (cycles, support, eol), the npm
+// registry packument (release dates, React peer per version), and the
+// react-native-community/rn-diff-purge templates (targetSdk per series).
+// No dependencies; needs Node 18+ for fetch.
+'use strict'
+const fs = require('fs')
+const os = require('os')
+const path = require('path')
+
+const DEBUG = process.env.DEBUG === 'true'
+const CACHE_DIR = path.join(os.homedir(), '.cache', 'rn_versions')
+const CACHE_TTL_MS = 6 * 60 * 60 * 1000
+const EOL_URL = 'https://endoflife.date/api/react-native.json'
+const NPM_URL = 'https://registry.npmjs.org/react-native'
+const TEMPLATE_GRADLE = v => `https://raw.githubusercontent.com/react-native-community/rn-diff-purge/release/${v}/RnDiffApp/android/build.gradle`
+
+// --- options -------------------------------------------------------------
+const opts = { allInSeries: false, allTime: false, refresh: false }
+for (const a of process.argv.slice(2)) {
+  if (a === '-a' || a === '--all-series') opts.allInSeries = true
+  else if (a === '-A' || a === '--all-time') opts.allTime = true
+  else if (a === '--refresh') opts.refresh = true
+  else if (a === '-h' || a === '--help') {
+    console.log(`Usage: rn_versions [options]
+    -a, --all-series   Show all versions in each series (no truncation)
+    -A, --all-time     Show all historical React Native series, not just from your current version forward
+        --refresh      Re-fetch instead of using the ${CACHE_TTL_MS / 3600000}h cache in ${CACHE_DIR}
+    -h, --help         Prints this help`)
+    process.exit(0)
+  } else {
+    console.error(`unknown option: ${a}`)
+    process.exit(2)
+  }
+}
+
+// --- colours (off when piped or NO_COLOR) ---------------------------------
+const useColor = process.stdout.isTTY && !process.env.NO_COLOR
+const paint = code => s => (useColor ? `\x1b[${code}m${s}\x1b[0m` : s)
+const green = paint('32'), yellow = paint('1;33'), cyan = paint('36'), grey = paint('90'), red = paint('31'), bwhite = paint('1;37')
+
+// --- semver helpers (enough for RN's x.y.z[-pre]) --------------------------
+const parse = v => {
+  const m = String(v).match(/^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/)
+  return m ? { raw: v, major: +m[1], minor: +m[2], patch: +m[3], pre: m[4] || null } : null
+}
+const cmp = (a, b) =>
+  a.major - b.major || a.minor - b.minor || a.patch - b.patch || (a.pre === b.pre ? 0 : a.pre === null ? 1 : b.pre === null ? -1 : a.pre.localeCompare(b.pre, undefined, { numeric: true }))
+const series = v => `${v.major}.${v.minor}`
+const cmpSeries = (a, b) => {
+  const [am, an] = a.split('.').map(Number), [bm, bn] = b.split('.').map(Number)
+  return am - bm || an - bn
+}
+
+// --- find the local project ---------------------------------------------
+function readJson(p) {
+  try {
+    return JSON.parse(fs.readFileSync(p, 'utf8'))
+  } catch {
+    return null
+  }
+}
+function findProject(start) {
+  let dir = start
+  const found = { installed: null, react: null, declared: null, projectDir: null, targetSdk: null }
+  for (;;) {
+    const rn = readJson(path.join(dir, 'node_modules/react-native/package.json'))
+    if (rn && !found.installed) {
+      found.installed = rn.version
+      found.projectDir = dir
+      found.react = readJson(path.join(dir, 'node_modules/react/package.json'))?.version || null
+    }
+    const pkg = readJson(path.join(dir, 'package.json'))
+    const declared = pkg?.dependencies?.['react-native']
+    if (declared && !found.declared) {
+      found.declared = declared
+      found.projectDir ||= dir
+    }
+    if (!found.targetSdk) {
+      const candidates = [path.join(dir, 'android/build.gradle')]
+      for (const sub of ['apps', 'packages']) {
+        const base = path.join(dir, sub)
+        if (fs.existsSync(base)) for (const d of fs.readdirSync(base)) candidates.push(path.join(base, d, 'android/build.gradle'))
+      }
+      for (const c of candidates) {
+        if (!fs.existsSync(c)) continue
+        const m = fs.readFileSync(c, 'utf8').match(/targetSdkVersion\s*=\s*(\d+)/)
+        if (m) {
+          found.targetSdk = { value: +m[1], file: path.relative(start, c) || c }
+          break
+        }
+      }
+    }
+    if (found.installed && found.targetSdk) break
+    const parent = path.dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return found
+}
+
+// --- fetch with a small disk cache ---------------------------------------
+async function cachedFetch(url, label) {
+  const key = url.replace(/[^a-z0-9]+/gi, '_').slice(-120) + '.json'
+  const file = path.join(CACHE_DIR, key)
+  if (!opts.refresh) {
+    try {
+      const st = fs.statSync(file)
+      if (Date.now() - st.mtimeMs < CACHE_TTL_MS) return fs.readFileSync(file, 'utf8')
+    } catch {}
+  }
+  if (DEBUG) console.error(`DEBUG: fetching ${label} from ${url}`)
+  const res = await fetch(url, { signal: AbortSignal.timeout(30000) })
+  if (!res.ok) throw new Error(`${label}: HTTP ${res.status}`)
+  const text = await res.text()
+  fs.mkdirSync(CACHE_DIR, { recursive: true })
+  fs.writeFileSync(file, text)
+  return text
+}
+const tryFetch = (url, label) => cachedFetch(url, label).catch(e => (DEBUG && console.error(`DEBUG: ${e.message}`), null))
+
+// --- dates --------------------------------------------------------------
+const today = new Date()
+const iso = d => new Date(d).toISOString().slice(0, 10)
+const inMonths = n => new Date(today.getFullYear(), today.getMonth() + n, today.getDate())
+const eolStatus = date => (!date ? null : new Date(date) < today ? 'red' : new Date(date) < inMonths(6) ? 'yellow' : 'green')
+const tint = (status, s) => (status === 'red' ? red(s) : status === 'yellow' ? yellow(s) : status === 'green' ? green(s) : s)
+
+// --- main ----------------------------------------------------------------
+async function main() {
+  const project = findProject(process.cwd())
+  const currentStr = project.installed || (project.declared && parse(project.declared.replace(/^[\^~=v]/, '')) ? project.declared.replace(/^[\^~=v]/, '') : null)
+  const current = currentStr ? parse(currentStr) : null
+
+  if (current) {
+    const how = project.installed ? '' : grey(` (declared in package.json as ${project.declared}, not installed)`)
+    console.log(`Checking your local React Native version... ${cyan(current.raw)}${project.react ? `  (react ${project.react})` : ''}${how}`)
+  } else {
+    console.log(yellow(`No React Native project found from ${process.cwd()}; showing the release timeline.`))
+  }
+  console.log(grey(`Fetching EOL data from ${EOL_URL} ...`))
+  console.log(grey(`Fetching release data from ${NPM_URL} ...`))
+
+  const [eolText, npmText] = await Promise.all([tryFetch(EOL_URL, 'EOL data'), tryFetch(NPM_URL, 'npm registry data')])
+  if (!npmText) {
+    console.log(red('Could not fetch release data from the npm registry.'))
+    process.exit(1)
+  }
+  if (!eolText) console.log(yellow('Warning: Could not fetch End-of-Life data. Proceeding without it.'))
+  const eolCycles = eolText ? JSON.parse(eolText) : []
+  const eolBySeries = Object.fromEntries(eolCycles.map(c => [c.cycle, c]))
+  const packument = JSON.parse(npmText)
+
+  // Releases: every non-nightly version with a publish date; prereleases only
+  // where the base version has no final release (mirrors rails_versions).
+  // The registry also holds nightlies and a 1000.0.0 placeholder; keep only the
+  // real line (nothing above the major of the `latest` tag).
+  const latestMajor = parse(packument['dist-tags']?.latest || '0.0.0')?.major ?? 0
+  const all = Object.keys(packument.versions)
+    .map(parse)
+    .filter(v => v && v.major <= latestMajor && !/nightly|canary/.test(v.pre || ''))
+    .map(v => ({ v, date: packument.time[v.raw] ? iso(packument.time[v.raw]) : '?' }))
+  const finals = new Set(all.filter(r => !r.v.pre).map(r => `${r.v.major}.${r.v.minor}.${r.v.patch}`))
+  const releases = all.filter(r => !r.v.pre || !finals.has(`${r.v.major}.${r.v.minor}.${r.v.patch}`))
+
+  const bySeries = {}
+  for (const r of releases) (bySeries[series(r.v)] ||= []).push(r)
+  for (const k in bySeries) bySeries[k].sort((a, b) => cmp(b.v, a.v))
+  const allSeries = Object.keys(bySeries).sort(cmpSeries).reverse()
+
+  const currentSeries = current ? series(current) : null
+  let visible = allSeries
+  if (!opts.allTime) {
+    visible = currentSeries ? allSeries.filter(s => cmpSeries(s, currentSeries) >= 0) : allSeries.slice(0, 4)
+  }
+
+  // Template targetSdk per visible series (from the newest release in it).
+  const templates = Object.fromEntries(
+    await Promise.all(
+      visible.map(async s => {
+        const newest = bySeries[s][0].v.raw
+        const text = await tryFetch(TEMPLATE_GRADLE(newest), `template ${newest}`)
+        const m = text && text.match(/targetSdkVersion\s*=\s*(\d+)/)
+        return [s, m ? +m[1] : null]
+      }),
+    ),
+  )
+
+  console.log('')
+  for (const s of visible) {
+    const rel = bySeries[s]
+    const eol = eolBySeries[s]
+    const isCurrentSeries = s === currentSeries
+    const isOldSeries = currentSeries && cmpSeries(s, currentSeries) < 0
+
+    const bits = []
+    if (eol?.releaseDate) bits.push(`Released: ${eol.releaseDate}`)
+    if (eol) {
+      if (eol.support === true) bits.push('support: active')
+      else if (eol.support) bits.push(`support ${new Date(eol.support) < today ? 'ended' : 'until'}: ${eol.support}`)
+      if (eol.eol === false) bits.push('EOL: not yet')
+      else if (eol.eol) bits.push(`EOL: ${eol.eol}`)
+    }
+    const status = eol ? (eol.eol && eol.eol !== false ? eolStatus(eol.eol) : eol.support && eol.support !== true && new Date(eol.support) < today ? 'yellow' : 'green') : null
+    const info = bits.length ? tint(status, ` (${bits.join(', ')})`) : ''
+    const peer = packument.versions[rel[0].v.raw]?.peerDependencies?.react
+    const extras = [peer ? `React ${peer}` : null, templates[s] ? `template targetSdk ${templates[s]}` : null].filter(Boolean)
+    let header = `${bwhite(`--- React Native ${s} ---`)}${info}${extras.length ? grey(`  ${extras.join('  ')}`) : ''}`
+    if (isCurrentSeries && project.targetSdk && templates[s] && project.targetSdk.value !== templates[s]) {
+      header += yellow(`  (your ${project.targetSdk.file}: targetSdk ${project.targetSdk.value})`)
+    }
+    console.log(header)
+
+    // Truncate long series to the newest 5, the oldest 5, and your version.
+    let toShow = rel
+    if (rel.length > 10 && !opts.allInSeries) {
+      const idx = new Set([0, 1, 2, 3, 4, rel.length - 5, rel.length - 4, rel.length - 3, rel.length - 2, rel.length - 1])
+      const ci = current ? rel.findIndex(r => r.v.raw === current.raw) : -1
+      if (ci >= 0) idx.add(ci)
+      toShow = []
+      let last = -1
+      for (const i of [...idx].sort((a, b) => a - b)) {
+        if (last !== -1 && i > last + 1) toShow.push('...')
+        toShow.push(rel[i])
+        last = i
+      }
+    }
+    for (const item of toShow) {
+      if (item === '...') {
+        console.log(isOldSeries ? grey('  ...') : '  ...')
+        continue
+      }
+      const line = `  ${item.v.raw.padEnd(18)} (Released: ${item.date})`
+      const isHere = current && item.v.raw === current.raw
+      const isOld = current && (isOldSeries || (isCurrentSeries && cmp(item.v, current) < 0))
+      if (isHere) console.log(tint(status || 'green', `${line}  <-- You are here`))
+      else console.log(isOld ? grey(line) : line)
+    }
+    console.log('')
+  }
+
+  if (current && eolBySeries[currentSeries]) {
+    const e = eolBySeries[currentSeries]
+    // "Newest" means the newest series that has shipped a final release; an RC-only
+    // series (0.88.0-rc.0) is a heads-up, not something to be behind.
+    const newest = allSeries.find(s => bySeries[s].some(r => !r.v.pre)) || allSeries[0]
+    if (e.eol && e.eol !== false && new Date(e.eol) < today) console.log(red(`React Native ${currentSeries} reached end-of-life on ${e.eol}. Newest series: ${newest}.`))
+    else if (e.support && e.support !== true && new Date(e.support) < today) console.log(yellow(`Support for React Native ${currentSeries} ended ${e.support} (no more patch releases). Newest series: ${newest}.`))
+    else if (currentSeries !== newest) console.log(`React Native ${currentSeries} still gets patches, but ${newest} is out.`)
+    else if (bySeries[currentSeries][0].v.raw !== current.raw) console.log(`A newer patch exists in your series: ${bySeries[currentSeries][0].v.raw}.`)
+    else console.log(green('You are on the newest release.'))
+  }
+}
+
+main().catch(e => {
+  console.error(red('An unexpected error occurred:'), e.message)
+  if (DEBUG) console.error(grey(e.stack))
+  process.exit(1)
+})
