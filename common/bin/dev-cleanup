@@ -1,0 +1,392 @@
+#!/usr/bin/env bash
+#
+# dev-cleanup: Clean up indexing-heavy junk in Rails/dev projects
+#
+# Tasks:
+#   - Clear Rails log/ directories (*.log, rotated, compressed)
+#   - Clear tmp/capybara/ screenshot directories
+#   - Clear stale tmp/megatest/ files (JSONL results, temp .rb files)
+#   - Prune fireup logs older than 7 days
+#   - Clear npm _cacache and Playwright browser caches
+#
+# Runs daily via launchd to prevent disk bloat and reduce Spotlight load.
+#
+# Usage:
+#   dev-cleanup [path]          # default: ~/Documents/dev
+#   dev-cleanup --dry-run       # show what would be deleted
+
+set -euo pipefail
+
+DIM='\033[2m'
+GREEN='\033[0;32m'
+CYAN='\033[0;36m'
+YELLOW='\033[0;33m'
+RESET='\033[0m'
+
+root="${HOME}/Documents/dev"
+dry_run=false
+
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run) dry_run=true ;;
+    --*)       echo "Unknown option: $arg"; exit 1 ;;
+    *)         root="$arg" ;;
+  esac
+done
+
+if [ ! -d "$root" ]; then
+  echo "Directory not found: $root"
+  exit 1
+fi
+
+# launchd-spawned bash has no Documents access unless /bin/bash is granted
+# Full Disk Access (System Settings > Privacy & Security). Don't fail
+# silently -- say so, then still run the parts that don't need it.
+if ! ls "$root" >/dev/null 2>&1; then
+  echo "WARNING: cannot read $root (macOS TCC). Project cleanup will be skipped."
+  echo "         Grant Full Disk Access to /bin/bash to fix."
+fi
+
+format_size() {
+  local kb=$1
+  if [ "$kb" -ge 1048576 ]; then
+    echo "$(( kb / 1048576 ))G"
+  elif [ "$kb" -ge 1024 ]; then
+    echo "$(( kb / 1024 ))M"
+  else
+    echo "${kb}K"
+  fi
+}
+
+grand_total_kb=0
+grand_total_files=0
+
+# ── Rails logs ──────────────────────────────────────────────────────
+
+echo "=== Rails logs ==="
+echo ""
+
+logs_kb=0
+logs_files=0
+logs_projects=0
+
+while IFS= read -r gemfile; do
+  project_dir=$(dirname "$gemfile")
+  log_dir="$project_dir/log"
+
+  [ ! -d "$log_dir" ] && continue
+
+  # Check it's actually a Rails project
+  if [ ! -f "$project_dir/config/environment.rb" ] && [ ! -f "$project_dir/bin/rails" ]; then
+    continue
+  fi
+
+  file_count=$(find "$log_dir" -type f 2>/dev/null | wc -l | tr -d ' ')
+  [ "$file_count" -eq 0 ] && continue
+
+  size_kb=$(du -sk "$log_dir" 2>/dev/null | awk '{print $1}')
+
+  logs_projects=$((logs_projects + 1))
+  logs_kb=$((logs_kb + size_kb))
+  logs_files=$((logs_files + file_count))
+
+  if [ "$dry_run" = true ]; then
+    echo -e "  ${CYAN}$(format_size "$size_kb")${RESET}\t${file_count} files\t$log_dir"
+  else
+    rm -f "$log_dir"/*.log "$log_dir"/*.log.[0-9]* 2>/dev/null || true
+    rm -f "$log_dir"/*.gz 2>/dev/null || true
+    echo -e "  ${GREEN}cleared${RESET}\t$(format_size "$size_kb")\t$log_dir"
+  fi
+done < <(find "$root" -maxdepth 4 -name "Gemfile" -type f 2>/dev/null)
+
+grand_total_kb=$((grand_total_kb + logs_kb))
+grand_total_files=$((grand_total_files + logs_files))
+
+if [ "$dry_run" = true ]; then
+  echo -e "\nWould clear $logs_files files ($(format_size "$logs_kb")) across $logs_projects project(s)."
+else
+  echo -e "\nCleared $logs_files files ($(format_size "$logs_kb")) across $logs_projects project(s)."
+fi
+
+# ── Capybara screenshots ────────────────────────────────────────────
+
+echo ""
+echo "=== Capybara screenshots ==="
+echo ""
+
+cap_kb=0
+cap_files=0
+cap_dirs=0
+
+while IFS= read -r cap_dir; do
+  file_count=$(find "$cap_dir" -type f 2>/dev/null | wc -l | tr -d ' ')
+  [ "$file_count" -eq 0 ] && continue
+
+  size_kb=$(du -sk "$cap_dir" 2>/dev/null | awk '{print $1}')
+
+  cap_dirs=$((cap_dirs + 1))
+  cap_kb=$((cap_kb + size_kb))
+  cap_files=$((cap_files + file_count))
+
+  if [ "$dry_run" = true ]; then
+    echo -e "  ${CYAN}$(format_size "$size_kb")${RESET}\t${file_count} files\t$cap_dir"
+  else
+    rm -rf "$cap_dir"/*
+    echo -e "  ${GREEN}cleared${RESET}\t$(format_size "$size_kb")\t$cap_dir"
+  fi
+done < <(find "$root" -maxdepth 5 -type d -name "capybara" -path "*/tmp/capybara" 2>/dev/null)
+
+grand_total_kb=$((grand_total_kb + cap_kb))
+grand_total_files=$((grand_total_files + cap_files))
+
+if [ "$dry_run" = true ]; then
+  echo -e "\nWould clear $cap_files files ($(format_size "$cap_kb")) across $cap_dirs dir(s)."
+else
+  echo -e "\nCleared $cap_files files ($(format_size "$cap_kb")) across $cap_dirs dir(s)."
+fi
+
+# ── Megatest temp files ─────────────────────────────────────────────
+
+echo ""
+echo "=== Megatest temp files ==="
+echo ""
+
+mt_kb=0
+mt_files=0
+mt_dirs=0
+
+while IFS= read -r mt_dir; do
+  # Clean up stale .rb shims (keep files modified in last hour for active runs)
+  stale_rb=$(find "$mt_dir" -name "*.rb" -type f -mmin +60 2>/dev/null)
+  # Clean up JSONL result files in parent tmp/ (keep last 5 by mtime)
+  parent_tmp=$(dirname "$mt_dir")
+  stale_jsonl=$(ls -t "$parent_tmp"/megatest-*.jsonl 2>/dev/null | tail -n +6)
+
+  combined="$stale_rb"$'\n'"$stale_jsonl"
+  combined=$(echo "$combined" | sed '/^$/d')
+
+  [ -z "$combined" ] && continue
+
+  file_count=$(echo "$combined" | wc -l | tr -d ' ')
+  size_kb=$(echo "$combined" | xargs du -sk 2>/dev/null | awk '{s+=$1} END{print s+0}')
+
+  [ "$size_kb" -eq 0 ] && [ "$file_count" -eq 0 ] && continue
+
+  mt_dirs=$((mt_dirs + 1))
+  mt_kb=$((mt_kb + size_kb))
+  mt_files=$((mt_files + file_count))
+
+  if [ "$dry_run" = true ]; then
+    echo -e "  ${CYAN}$(format_size "$size_kb")${RESET}\t${file_count} files\t$mt_dir"
+  else
+    echo "$combined" | while IFS= read -r f; do
+      [ -z "$f" ] && continue
+      rm -f "$f"
+    done
+    echo -e "  ${GREEN}cleared${RESET}\t$(format_size "$size_kb")\t$mt_dir"
+  fi
+done < <(find "$root" -maxdepth 5 -type d -name "megatest" -path "*/tmp/megatest" 2>/dev/null)
+
+grand_total_kb=$((grand_total_kb + mt_kb))
+grand_total_files=$((grand_total_files + mt_files))
+
+if [ "$dry_run" = true ]; then
+  echo -e "\nWould clear $mt_files files ($(format_size "$mt_kb")) across $mt_dirs dir(s)."
+else
+  echo -e "\nCleared $mt_files files ($(format_size "$mt_kb")) across $mt_dirs dir(s)."
+fi
+
+# ── Old chromedriver versions ──────────────────────────────────────
+
+echo ""
+echo "=== Chromedriver cache ==="
+echo ""
+
+cd_kb=0
+cd_files=0
+CACHE_DIR="$HOME/.cache/selenium/chromedriver/mac-arm64"
+
+if [ -d "$CACHE_DIR" ]; then
+  # Sort by mtime, newest first — first entry is the active version
+  VERSIONS=($(ls -t "$CACHE_DIR" 2>/dev/null))
+  if [ "${#VERSIONS[@]}" -gt 2 ]; then
+    ACTIVE="${VERSIONS[0]}"
+    # Extract major.minor.point prefix (e.g. 145.0.7632 from 145.0.7632.117)
+    ACTIVE_POINT=$(echo "$ACTIVE" | sed 's/\.[^.]*$//')
+    # Extract major version (e.g. 145 from 145.0.7632.117)
+    ACTIVE_MAJOR=$(echo "$ACTIVE" | cut -d. -f1)
+
+    KEPT_SAME_POINT=""
+    KEPT_PREV_MAJOR=""
+    for ver in "${VERSIONS[@]}"; do
+      ver_point=$(echo "$ver" | sed 's/\.[^.]*$//')
+      ver_major=$(echo "$ver" | cut -d. -f1)
+
+      # Always keep active
+      if [ "$ver" = "$ACTIVE" ]; then
+        continue
+      fi
+
+      # Keep one previous on same point release
+      if [ "$ver_point" = "$ACTIVE_POINT" ] && [ -z "$KEPT_SAME_POINT" ]; then
+        KEPT_SAME_POINT="$ver"
+        continue
+      fi
+
+      # Keep latest from previous major version
+      if [ "$ver_major" != "$ACTIVE_MAJOR" ] && [ -z "$KEPT_PREV_MAJOR" ]; then
+        KEPT_PREV_MAJOR="$ver"
+        continue
+      fi
+
+      # Prune the rest
+      ver_dir="$CACHE_DIR/$ver"
+      size_kb=$(du -sk "$ver_dir" 2>/dev/null | awk '{print $1}')
+      file_count=$(find "$ver_dir" -type f 2>/dev/null | wc -l | tr -d ' ')
+      cd_kb=$((cd_kb + size_kb))
+      cd_files=$((cd_files + file_count))
+
+      if [ "$dry_run" = true ]; then
+        echo -e "  ${CYAN}$(format_size "$size_kb")${RESET}\t$ver"
+      else
+        rm -rf "${ver_dir:?}"
+        echo -e "  ${GREEN}pruned${RESET}\t$(format_size "$size_kb")\t$ver"
+      fi
+    done
+  fi
+
+  kept="$ACTIVE"
+  [ -n "$KEPT_SAME_POINT" ] && kept="$kept, $KEPT_SAME_POINT"
+  [ -n "$KEPT_PREV_MAJOR" ] && kept="$kept, $KEPT_PREV_MAJOR"
+  echo -e "  ${DIM}keeping: $kept${RESET}"
+fi
+
+grand_total_kb=$((grand_total_kb + cd_kb))
+grand_total_files=$((grand_total_files + cd_files))
+
+if [ "$dry_run" = true ]; then
+  echo -e "\nWould prune $cd_files files ($(format_size "$cd_kb"))."
+else
+  echo -e "\nPruned $cd_files files ($(format_size "$cd_kb"))."
+fi
+
+# ── Fireup logs ────────────────────────────────────────────────────
+
+echo ""
+echo "=== Fireup logs ==="
+echo ""
+
+fu_kb=0
+fu_files=0
+FIREUP_LOG_DIR="$HOME/Library/Logs/fireup"
+
+if [ -d "$FIREUP_LOG_DIR" ]; then
+  stale_logs=$(find "$FIREUP_LOG_DIR" -type f -mtime +7 2>/dev/null)
+  count=$(echo "$stale_logs" | grep -c . 2>/dev/null || true)
+  count=${count:-0}
+
+  if [ "$count" -gt 0 ]; then
+    fu_kb=$(echo "$stale_logs" | xargs du -sk 2>/dev/null | awk '{s+=$1} END{print s+0}')
+    fu_files=$count
+
+    if [ "$dry_run" = true ]; then
+      echo -e "  ${CYAN}$(format_size "$fu_kb")${RESET}\t$fu_files files older than 7d"
+    else
+      echo "$stale_logs" | xargs rm -f 2>/dev/null
+      find "$FIREUP_LOG_DIR" -type d -empty -delete 2>/dev/null || true
+      echo -e "  ${GREEN}cleared${RESET}\t$(format_size "$fu_kb")\t$fu_files files older than 7d"
+    fi
+  else
+    echo "  (nothing to prune)"
+  fi
+fi
+
+grand_total_kb=$((grand_total_kb + fu_kb))
+grand_total_files=$((grand_total_files + fu_files))
+
+# ── Package manager caches ─────────────────────────────────────────
+
+echo ""
+echo "=== Package manager caches ==="
+echo ""
+
+pm_kb=0
+
+clean_cache_dir() {
+  local label="$1" dir="$2"
+  [ ! -d "$dir" ] && return
+
+  local size_kb
+  size_kb=$(du -sk "$dir" 2>/dev/null | awk '{print $1}')
+  [ "$size_kb" -eq 0 ] && return
+
+  pm_kb=$((pm_kb + size_kb))
+
+  if [ "$dry_run" = true ]; then
+    echo -e "  ${CYAN}$(format_size "$size_kb")${RESET}\t$label ($dir)"
+  else
+    rm -rf "$dir"
+    echo -e "  ${GREEN}cleared${RESET}\t$(format_size "$size_kb")\t$label"
+  fi
+}
+
+clean_cache_cmd() {
+  local label="$1" cmd="$2"
+  if ! command -v "${cmd%% *}" &>/dev/null; then return; fi
+
+  if [ "$dry_run" = true ]; then
+    echo -e "  ${YELLOW}available${RESET}\t$label ($cmd)"
+  else
+    eval "$cmd" >/dev/null 2>&1 || true
+    echo -e "  ${GREEN}cleaned${RESET}\t$label"
+  fi
+}
+
+# Directories to wipe entirely (all re-downloadable)
+clean_cache_dir "puppeteer"    "$HOME/.cache/puppeteer"
+clean_cache_dir "act"          "$HOME/.cache/act"
+clean_cache_dir "torch"        "$HOME/.cache/torch"
+clean_cache_dir "npm"          "$HOME/.npm/_cacache"
+
+# Playwright: keep the 2 newest builds per browser family (the MCP server
+# and per-project playwright versions need them), prune older builds.
+PW_DIR="$HOME/Library/Caches/ms-playwright"
+if [ -d "$PW_DIR" ]; then
+  for family in chromium chromium_headless_shell firefox webkit ffmpeg; do
+    while IFS= read -r d; do
+      [ -z "$d" ] && continue
+      size_kb=$(du -sk "$d" 2>/dev/null | awk '{print $1}')
+      pm_kb=$((pm_kb + size_kb))
+      if [ "$dry_run" = true ]; then
+        echo -e "  ${CYAN}$(format_size "$size_kb")${RESET}\tplaywright $(basename "$d") (older build)"
+      else
+        rm -rf "$d"
+        echo -e "  ${GREEN}cleared${RESET}\t$(format_size "$size_kb")\tplaywright $(basename "$d")"
+      fi
+    done < <(ls -d "$PW_DIR/${family}"-[0-9]* 2>/dev/null | sort -t- -k2,2n | sed '$d' | sed '$d')
+  done
+fi
+
+# Commands that manage their own cleanup
+clean_cache_cmd "uv"           "uv cache clean"
+clean_cache_cmd "yarn"         "yarn cache clean"
+clean_cache_cmd "pip"          "python3 -m pip cache purge"
+clean_cache_cmd "homebrew"     "brew cleanup"
+
+grand_total_kb=$((grand_total_kb + pm_kb))
+
+if [ "$dry_run" = true ]; then
+  echo -e "\nWould clear ~$(format_size "$pm_kb") of caches (+ uv/yarn/pip/brew managed amounts)."
+else
+  echo -e "\nCleared ~$(format_size "$pm_kb") of caches (+ uv/yarn/pip/brew managed amounts)."
+fi
+
+# ── Summary ─────────────────────────────────────────────────────────
+
+echo ""
+echo "=============================="
+if [ "$dry_run" = true ]; then
+  echo "Total: would clear $grand_total_files files ($(format_size "$grand_total_kb"))"
+else
+  echo "Total: cleared $grand_total_files files ($(format_size "$grand_total_kb"))"
+fi
