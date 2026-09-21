@@ -55,5 +55,8 @@ palette = 15=#ffffff
 
 copy-on-select = clipboard
 
+# Default boundary chars minus $ so double-click selects $var/... paths whole
+selection-word-chars = "\t '\"│`|:;,()[]{}<>"
+
 # Disable tab/window restore on startup (investigating system freezes)
 window-save-state = never
