@@ -838,7 +838,21 @@ alias gcogems="git checkout Gemfile Gemfile.lock"
 alias gcojs="git_checkout_ignore_missing package.json package-lock.json yarn.lock" # quickly revert JS package changes
 
 alias gcop="git checkout --patch"
-alias gcom='git checkout $(main_branch)'
+# Check out the main branch. Git won't check out a branch that another worktree
+# already has, so in that case detach at it instead (same commit, no branch);
+# `git switch -c <name>` from there starts new work.
+gcom() {
+  local branch other
+  branch=$(main_branch) || { echo "gcom: no main/master/develop branch" >&2; return 1; }
+  other=$(git worktree list --porcelain | awk -v ref="branch refs/heads/$branch" -v here="$(git rev-parse --show-toplevel)" \
+    '/^worktree / { wt = substr($0, 10) } $0 == ref && wt != here { print wt }')
+  if [ -n "$other" ]; then
+    echo "gcom: $branch is checked out in $other; detaching at $branch here" >&2
+    git switch --detach "$branch" "$@"
+  else
+    git checkout "$branch" "$@"
+  fi
+}
 alias gcomm="git commit --message"
 alias gcn="git commit -n"
 alias gca="git commit -m 'Alphabetize'"
