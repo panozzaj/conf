@@ -65,7 +65,17 @@ fzf-download-widget() {
 zle -N fzf-download-widget
 bindkey '^Xd' fzf-download-widget
 
-eval "$(try-ink init)"
+# Cache `try-ink init` output (static; saves a node startup per shell) and
+# only regenerate when the try-ink source is newer than the cache.
+() {
+  local cache=$HOME/.cache/try-ink-init.zsh src=$HOME/Documents/dev/try-ink/src
+  local -a newest=($src/**/*(N.om[1]))
+  if [[ ! -s $cache || ( -n $newest && $newest -nt $cache ) ]]; then
+    mkdir -p ${cache:h}
+    try-ink init > $cache.tmp 2>/dev/null && [[ -s $cache.tmp ]] && mv $cache.tmp $cache
+  fi
+  [[ -s $cache ]] && source $cache
+}
 
 # GNU LS_COLORS for colored completions (macOS uses LSCOLORS, but zsh/fzf-tab need LS_COLORS)
 eval "$(gdircolors -b)"
