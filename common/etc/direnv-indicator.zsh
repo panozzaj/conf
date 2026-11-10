@@ -1,14 +1,17 @@
 # Prompt indicator for direnv: shows a single character when a .envrc is
 # loaded. The character is an OSC 8 hyperlink, so in Ghostty:
 #   - cmd+hover -> link preview shows the exported variable names, e.g.
-#                  file:///Users/me/.cache/direnv-indicator/HEROKU_API_KEY,FOO/code
-#   - cmd+click -> opens the project folder in Finder
+#                  file:///Users/me/.cache/direnv-indicator/HEROKU_API_KEY,FOO/code.envrc.txt
+#   - cmd+click -> opens the .envrc in the default .txt app (MacVim)
 # Pairs with log_format = "-" in ~/.config/direnv/direnv.toml (silent direnv).
 #
-# Why the symlink: Ghostty refuses OSC 8 file:// links with a #fragment or
-# ?query, so the var names can't ride along on a link to the .envrc itself.
-# Instead we link to a symlink whose path spells out the names; Ghostty
-# resolves it and opens the real folder.
+# Why the hard link: Ghostty refuses OSC 8 file:// links with a #fragment or
+# ?query, so the var names can't ride along on a link to the .envrc itself,
+# and it resolves symlinks before opening (an extensionless .envrc has no
+# default app). A hard link named <VARS>/<folder>.envrc.txt is the same file
+# with a path that spells out the names and a .txt extension. Vim edits
+# hard-linked files in place (backupcopy=auto), so edits reach the real file.
+# Falls back to a symlink to the folder if hard linking fails (other volume).
 #
 # Usage: include ${direnv_indicator} in a single-quoted PROMPT/RPROMPT.
 
@@ -52,9 +55,13 @@ _direnv_indicator_update() {
   label=${label[1,200]}  # stay under the 255-byte filename limit
 
   local link_dir=$_direnv_indicator_cache_dir/$label
-  local link=$link_dir/${dir:t}
-  if [[ ! -L $link || ${link:A} != ${dir:A} ]]; then
-    mkdir -p -- $link_dir && ln -sfn -- $dir $link
+  local link=$link_dir/${dir:t}.envrc.txt
+  if [[ ! $link -ef $rc ]]; then
+    mkdir -p -- $link_dir
+    if ! ln -f -- $rc $link 2>/dev/null; then
+      link=$link_dir/${dir:t}
+      [[ $link -ef $dir ]] || ln -sfn -- $dir $link
+    fi
   fi
 
   # %{...%} marks the escape sequences as zero-width for prompt layout
