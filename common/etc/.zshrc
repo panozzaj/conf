@@ -1224,7 +1224,8 @@ preexec () {
 }
 
 # single quotes to evaluate each time the prompt is refreshed
-RPROMPT='${vcs_info_msg_0_}'
+source $CONF/common/etc/direnv-indicator.zsh
+RPROMPT='${direnv_indicator}${vcs_info_msg_0_}'
 
 # Calculate writing word diff between revisions. Cribbed / modified from:
 # http://stackoverflow.com/questions/2874318/quantifying-the-amount-of-change-in-a-git-diff
