@@ -78,7 +78,7 @@ bindkey '^Xd' fzf-download-widget
 }
 
 # GNU LS_COLORS for colored completions (macOS uses LSCOLORS, but zsh/fzf-tab need LS_COLORS)
-eval "$(gdircolors -b)"
+cached_eval gdircolors -b
 zstyle ':completion:*' list-colors ${(s.:.)LS_COLORS}
 
 # fzf-tab: replace zsh's default completion menu with fzf-powered fuzzy picker.

@@ -3,8 +3,31 @@ if [[ -d /opt/homebrew/share/zsh/site-functions ]]; then
   fpath=(/opt/homebrew/share/zsh/site-functions $fpath)
 fi
 
-# Standard zsh completion
-autoload -Uz compinit && compinit
+# Standard zsh completion. The full security audit (compaudit, ~20ms) only runs
+# when the dump is over a day old; otherwise trust the cached ~/.zcompdump.
+autoload -Uz compinit
+_zcompdump_stale=(${ZDOTDIR:-$HOME}/.zcompdump(N.mh+24))
+if [[ ! -s ${ZDOTDIR:-$HOME}/.zcompdump || -n $_zcompdump_stale ]]; then
+  compinit
+else
+  compinit -C
+fi
+unset _zcompdump_stale
+
+# Source the cached output of `cmd args...` (e.g. `tool completion zsh`), so
+# shells don't start a subprocess each time. The cache is regenerated when the
+# command's binary is newer than the cache (i.e. after an upgrade).
+# Usage: cached_eval direnv hook zsh
+cached_eval() {
+  local bin=${commands[$1]}
+  [[ -n $bin ]] || return 1
+  local cache=$HOME/.cache/zsh-cached-eval/${(j:_:)${@//[^A-Za-z0-9.-]/-}}.zsh
+  if [[ ! -s $cache || ${bin:A} -nt $cache ]]; then
+    mkdir -p ${cache:h}
+    "$@" >| $cache.tmp 2>/dev/null && [[ -s $cache.tmp ]] && mv $cache.tmp $cache
+  fi
+  [[ -s $cache ]] && source $cache
+}
 zmodload -i zsh/complist
 
 # Smart case first (lowercase matches either case, uppercase only uppercase),
@@ -1464,7 +1487,7 @@ if is_agent; then
 fi
 
 # megatest CLI completions (after PATH setup)
-eval "$(mt completion zsh)"
+cached_eval mt completion zsh
 
 # try-ink completions
 _try() {

@@ -1,7 +1,6 @@
-fzf_cellar_dir="$(brew --cellar fzf)"
-
-# Use the latest version of fzf since it uses versions
-fzf_dir="$(brew --cellar fzf)/$(ls "$(brew --cellar fzf)" | tail -n 1)"
+# Homebrew's stable opt/ symlink always points at the installed version
+# (avoids running `brew --cellar` several times per shell, ~80ms)
+fzf_dir=/opt/homebrew/opt/fzf
 
 # Setup fzf
 # ---------
