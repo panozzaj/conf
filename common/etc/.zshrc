@@ -7,8 +7,9 @@ fi
 autoload -Uz compinit && compinit
 zmodload -i zsh/complist
 
-# Exact match first, then case-insensitive, then fuzzy
-zstyle ':completion:*' matcher-list '' 'm:{a-zA-Z}={A-Za-z}' 'r:|[._-]=* r:|=*' 'l:|=* r:|=*'
+# Smart case first (lowercase matches either case, uppercase only uppercase),
+# then fully case-insensitive, then fuzzy
+zstyle ':completion:*' matcher-list 'm:{a-z}={A-Z}' 'm:{a-zA-Z}={A-Za-z}' 'r:|[._-]=* r:|=*' 'l:|=* r:|=*'
 setopt ALWAYS_LAST_PROMPT
 
 # Multi-column completion menu with interactive typeahead filtering
