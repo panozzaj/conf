@@ -1,0 +1,7 @@
+#!/bin/sh
+# Launch the playwright MCP server from a fixed local install, run with Homebrew's
+# node so it doesn't depend on the project's asdf Node version and skips the
+# per-session npm registry check that `npx …@latest` does.
+#
+# Install/update: cd ~/.local/share/mcp-servers && /opt/homebrew/bin/npm install @playwright/mcp@latest chrome-devtools-mcp@latest
+exec /opt/homebrew/bin/node "$HOME/.local/share/mcp-servers/node_modules/@playwright/mcp/cli.js" "$@"
