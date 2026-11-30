@@ -1,0 +1,108 @@
+{
+  "$schema": "https://lnav.org/schemas/format-v1.schema.json",
+  "heroku_log": {
+    "title": "Heroku logs",
+    "description": "heroku logs -t output for a Rails + Sidekiq app: router, Rails logger, Sidekiq, Heroku Postgres, dyno events, add-on metrics",
+    "url": "https://devcenter.heroku.com/articles/logging",
+    "regex": {
+      "router": {
+        "pattern": "^(?<timestamp>\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d+[+-]\\d{2}:\\d{2}) (?<source>heroku)\\[(?<dyno>router)\\]: (?:sock=(?<sock>\\w+) )?at=(?<level>\\w+) (?:code=(?<code>H\\d+) desc=\"(?<desc>[^\"]*)\" )?method=(?<method>\\S+) path=\"(?<path>[^\"]*)\" host=(?<host>\\S+) request_id=(?<opid>[\\w-]+) fwd=\"(?<fwd>[^\"]*)\" dyno=(?<target_dyno>\\S+) connect=(?<connect_ms>\\d+)ms service=(?<service_ms>\\d+)ms status=(?<status>\\d+) bytes=(?<bytes>\\d+)(?<body>.*)$"
+      },
+      "rails": {
+        "pattern": "^(?<timestamp>\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d+[+-]\\d{2}:\\d{2}) (?<source>app)\\[(?<dyno>[\\w.-]+)\\]: (?<level>[DIWEFA]), \\[[^\\]]+ #(?<pid>\\d+)\\]\\s+\\w+ -- : (?:\\[(?<opid>\\w{8}-\\w{4}-\\w{4}-\\w{4}-\\w{12})\\](?: |$))?(?=Completed (?<status>\\d{3}) [^\\d]*in (?<duration_ms>\\d+)ms)?(?<body>.*)$"
+      },
+      "rails_tagged": {
+        "pattern": "^(?<timestamp>\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d+[+-]\\d{2}:\\d{2}) (?<source>app)\\[(?<dyno>[\\w.-]+)\\]: \\[(?<opid>\\w{8}-\\w{4}-\\w{4}-\\w{4}-\\w{12})\\] ?(?<body>.*)$"
+      },
+      "sidekiq": {
+        "pattern": "^(?<timestamp>\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d+[+-]\\d{2}:\\d{2}) (?<source>app)\\[(?<dyno>[\\w.-]+)\\]: (?:\\x1b\\[[\\d;]*m)?(?<level>DEBUG|INFO|WARN|ERROR|FATAL) ?(?:\\x1b\\[0m)? pid=(?<pid>\\d+) tid=(?<tid>\\w+)(?: jid=(?<opid>[0-9a-f]+))?(?: class=(?<job_class>[\\w:]+))?(?: elapsed=(?<elapsed_s>[\\d.]+))?:? ?(?<body>.*)$"
+      },
+      "postgres": {
+        "pattern": "^(?<timestamp>\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d+[+-]\\d{2}:\\d{2}) (?<source>app)\\[(?<dyno>postgres)\\.\\d+\\]: \\[(?<database>\\w+)\\] \\[[\\d-]+\\]\\s+(?:sql_error_code|sqlstate) = (?<sqlstate>\\w+) .*? (?<level>LOG|INFO|NOTICE|WARNING|ERROR|FATAL|PANIC|DETAIL|HINT|STATEMENT|CONTEXT):\\s+(?:duration: (?<query_ms>[\\d.]+) ms\\s+)?(?<body>.*)$"
+      },
+      "dyno_error": {
+        "pattern": "^(?<timestamp>\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d+[+-]\\d{2}:\\d{2}) (?<source>heroku)\\[(?<dyno>[\\w.-]+)\\]: (?<body>Error (?<level>[RLH]\\d+) .*)$"
+      },
+      "dyno_memory": {
+        "pattern": "^(?<timestamp>\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d+[+-]\\d{2}:\\d{2}) (?<source>heroku)\\[(?<dyno>[\\w.-]+)\\]: (?<body>Process running mem=(?<mem_mb>\\d+)M\\((?<mem_pct>[\\d.]+)%\\).*)$"
+      },
+      "zz_plain": {
+        "pattern": "^(?<timestamp>\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d+[+-]\\d{2}:\\d{2}) (?<source>app|heroku)\\[(?<dyno>[\\w.-]+)\\]: (?!(?:sock=\\w+ )?at=\\w+ (?:code=H\\d+ desc=\"[^\"]*\" )?method=|[DIWEFA], \\[|\\[\\w{8}-\\w{4}-|(?:\\x1b\\[[\\d;]*m)?(?:DEBUG|INFO|WARN|ERROR|FATAL) ?(?:\\x1b\\[0m)? pid=|\\[\\w+\\] \\[[\\d-]+\\]\\s+(?:sql_error_code|sqlstate) =|Error [RLH]\\d|Process running mem=)(?<body>.*)$"
+      }
+    },
+    "level-field": "level",
+    "level": {
+      "fatal": "^(?:F|A|FATAL|PANIC|R15)$",
+      "error": "^(?:E|ERROR|error|R(?:1[0-2]|1[6-9]|\\d{3,})|L\\d+|H\\d+)$",
+      "warning": "^(?:W|WARN|WARNING|R1[3-4])$",
+      "info": "^(?:I|INFO|info|LOG|NOTICE|DETAIL|HINT|STATEMENT|CONTEXT)$",
+      "debug": "^(?:D|DEBUG)$"
+    },
+    "opid-field": "opid",
+    "value": {
+      "source": { "kind": "string", "identifier": true },
+      "dyno": { "kind": "string", "identifier": true },
+      "target_dyno": { "kind": "string", "identifier": true },
+      "opid": { "kind": "string", "identifier": true },
+      "pid": { "kind": "string", "identifier": true, "hidden": true },
+      "tid": { "kind": "string", "identifier": true, "hidden": true },
+      "code": { "kind": "string", "identifier": true },
+      "desc": { "kind": "string" },
+      "method": { "kind": "string", "identifier": true },
+      "path": { "kind": "string" },
+      "host": { "kind": "string", "identifier": true },
+      "sock": { "kind": "string", "identifier": true },
+      "fwd": { "kind": "string", "hidden": true },
+      "connect_ms": { "kind": "integer", "hidden": true },
+      "service_ms": { "kind": "integer" },
+      "status": { "kind": "integer", "identifier": true },
+      "bytes": { "kind": "integer", "hidden": true },
+      "duration_ms": { "kind": "integer" },
+      "job_class": { "kind": "string", "identifier": true },
+      "elapsed_s": { "kind": "float" },
+      "database": { "kind": "string", "identifier": true },
+      "sqlstate": { "kind": "string", "identifier": true },
+      "query_ms": { "kind": "float" },
+      "mem_mb": { "kind": "integer" },
+      "mem_pct": { "kind": "float" }
+    },
+    "sample": [
+      {
+        "line": "2026-10-20T21:39:00.415509+00:00 heroku[router]: at=info method=GET path=\"/roles?sort=name\" host=api.example.com request_id=1091ae5a-4611-b51b-3d07-431e7e94e7a6 fwd=\"10.0.0.1\" dyno=web.2 connect=0ms service=185ms status=200 bytes=11409 protocol=http1.1 tls=true tls_version=tls1.3"
+      },
+      {
+        "line": "2026-10-20T21:48:19.503739+00:00 heroku[router]: at=error code=H12 desc=\"Request timeout\" method=GET path=\"/hiring/candidates\" host=app.example.com request_id=0c4ad651-7d28-79a8-3550-52deb0dbc004 fwd=\"10.0.0.1\" dyno=web.2 connect=0ms service=30000ms status=503 bytes=567 protocol=http2.0 tls=true tls_version=tls1.3"
+      },
+      {
+        "line": "2026-10-20T21:35:59.536913+00:00 app[worker.1]: I, [2026-10-20T21:35:59.536736 #2]  INFO -- : Sending handoff emails to 0 candidates (3 in Airtable filter)"
+      },
+      {
+        "line": "2026-10-20T21:39:00.400000+00:00 app[web.2]: I, [2026-10-20T21:39:00.399000 #2]  INFO -- : [1091ae5a-4611-b51b-3d07-431e7e94e7a6] Completed 200 OK in 180ms (Views: 0.4ms | ActiveRecord: 143.3ms (12 queries, 0 cached) | GC: 1.2ms)"
+      },
+      {
+        "line": "2026-10-20T21:47:24.538929+00:00 app[web.2]: [c2462e07-b764-2b9a-7d48-4a89b9f558cf] ActionController::RoutingError (No route matches [GET] \"/x\"):"
+      },
+      {
+        "line": "2026-10-20T21:35:59.198527+00:00 app[worker.1]: \u001b[1;34mINFO \u001b[0m pid=2 tid=2pjq jid=72228e5e466909ff702d154d class=SendHandoffEmailsWorker: start"
+      },
+      {
+        "line": "2026-10-20T21:35:59.539853+00:00 app[worker.1]: \u001b[1;34mINFO \u001b[0m pid=2 tid=2pjq jid=72228e5e466909ff702d154d class=SendHandoffEmailsWorker elapsed=0.342: done"
+      },
+      {
+        "line": "2026-10-20T21:41:31.000000+00:00 app[postgres.1956]: [CHARCOAL] [5815-1]  sql_error_code = 00000 time_ms = \"2026-10-20 21:41:31.731 UTC\" pid=\"6\" proc_start_time=\"2026-10-07 05:52:30 UTC\" session_id=\"6ac5de1e.6\" vtid=\"\" tid=\"0\" log_line=\"7745\" LOG:  restartpoint starting: time"
+      },
+      {
+        "line": "2026-09-30T13:36:22.000000+00:00 app[postgres.2222940]: [BROWN] [12-1]  sql_error_code = 00000 time_ms = \"2026-09-30 13:36:22.039 UTC\" pid=\"1423166\" log_line=\"4\" LOG:  duration: 3165.657 ms  execute a41: SELECT 1"
+      },
+      {
+        "line": "2026-10-20T21:49:22.722224+00:00 heroku[web.2]: Error R14 (Memory quota exceeded)"
+      },
+      {
+        "line": "2026-10-20T21:49:22.720072+00:00 heroku[web.2]: Process running mem=1250M(122.1%)"
+      },
+      {
+        "line": "2026-10-20T21:37:46.000000+00:00 app[api]: Build started by user someone@example.com"
+      }
+    ]
+  }
+}
