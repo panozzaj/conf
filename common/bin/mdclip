@@ -1,0 +1,139 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Copy a Markdown draft (usually an email) to the macOS clipboard as rich text
+# (HTML, so pasted text takes the email's own font) plus a plain-text fallback.
+#
+#   mdclip tmp/m1-checklist.md            # copy; prints the subject line
+#   mdclip --dry-run tmp/m1-checklist.md  # check and print, don't copy
+#
+# A leading "Subject: ..." line is left out of the body and printed instead.
+#
+# Before copying, the result is checked against the source, and nothing is
+# copied if a check fails. Each check is a bug that has happened:
+#   - mojibake ("Hereâ€™s"): text decoded in the wrong encoding
+#   - lists merged into the line above ("**Racing** 7. Countdown..."): a list
+#     right under a line needs a blank line first, unless it starts at 1
+#   - lines joined ("Thanks, Anthony"): single newlines are kept as line breaks
+#   - list numbering that doesn't match the source (7, 13, 18...)
+# Tests: rspec ~/conf/common/bin/mdclip_spec.rb
+
+require 'open3'
+require 'optparse'
+
+module MdClip
+  LIST_ITEM = /\A\s*(?:\d+[.)]|[-*+])\s/
+  ORDERED_ITEM = /\A\s*(\d+)[.)]\s/
+  MOJIBAKE = /â€|Ã.|Â|�/
+
+  Result = Struct.new(:subject, :html, :plain, :problems, keyword_init: true)
+
+  module_function
+
+  def split_subject(markdown)
+    lines = markdown.lines
+    return [nil, markdown] unless lines.first&.start_with?('Subject:')
+
+    subject = lines.shift.delete_prefix('Subject:').strip
+    lines.shift while lines.first&.strip&.empty?
+    [subject, lines.join]
+  end
+
+  # Put a blank line before any list that directly follows a non-list line.
+  def separate_lists(markdown)
+    out = []
+    markdown.lines.each do |line|
+      prev = out.last
+      if line.match?(LIST_ITEM) && prev && !prev.strip.empty? && !prev.match?(LIST_ITEM)
+        out << "\n"
+      end
+      out << line
+    end
+    out.join
+  end
+
+  def pandoc(markdown, to)
+    args = ['pandoc', '-f', 'gfm+hard_line_breaks', '-t', to, '--wrap=none']
+    out, err, status = Open3.capture3(*args, stdin_data: markdown)
+    raise "pandoc failed: #{err}" unless status.success?
+
+    out.force_encoding('UTF-8')
+  end
+
+  def convert(markdown)
+    markdown = markdown.dup.force_encoding('UTF-8')
+    subject, body = split_subject(markdown)
+    body = separate_lists(body)
+    html = pandoc(body, 'html')
+    plain = pandoc(body, 'plain')
+    Result.new(subject: subject, html: html, plain: plain, problems: check(body, html, plain))
+  end
+
+  def content_lines(text)
+    text.lines.map(&:strip).reject(&:empty?)
+  end
+
+  def check(source, html, plain)
+    problems = []
+
+    bad = (html + plain).scan(MOJIBAKE).uniq
+    problems << "garbled characters (wrong encoding): #{bad.join(' ')}" if bad.any?
+
+    items = source.lines.count { |l| l.match?(LIST_ITEM) }
+    lis = html.scan('<li>').size
+    problems << "#{items} list items in the source but #{lis} in the output" if items != lis
+
+    starts = source.lines.each_cons(2).filter_map do |prev, line|
+      m = line.match(ORDERED_ITEM)
+      m[1].to_i if m && !prev.match?(ORDERED_ITEM)
+    end
+    starts.unshift(source.lines.first.match(ORDERED_ITEM)[1].to_i) if source.lines.first&.match?(ORDERED_ITEM)
+    out_starts = html.scan(/<ol([^>]*)>/).map { |(attrs)| attrs[/start="(\d+)"/, 1]&.to_i || 1 }
+    problems << "lists start at #{starts.inspect} in the source but #{out_starts.inspect} in the output" if starts != out_starts
+
+    src_lines = content_lines(source).size
+    out_lines = content_lines(plain).size
+    problems << "#{src_lines} lines in the source but #{out_lines} in the output (lines joined or split)" if src_lines != out_lines
+
+    problems
+  end
+
+  def copy_to_clipboard(html, plain)
+    hex = html.unpack1('H*')
+    plain_lit = plain.gsub('\\', '\\\\\\\\').gsub('"', '\\"')
+    script = %(set the clipboard to {«class HTML»:«data HTML#{hex}», string:"#{plain_lit}"})
+    _, err, status = Open3.capture3('osascript', '-e', script)
+    raise "osascript failed: #{err}" unless status.success?
+
+    pasted, = Open3.capture2('pbpaste')
+    pasted.force_encoding('UTF-8')
+    return if pasted.strip == plain.strip
+
+    raise 'clipboard read-back does not match the plain text'
+  end
+end
+
+if $PROGRAM_NAME == __FILE__
+  options = { dry_run: false }
+  parser = OptionParser.new do |o|
+    o.banner = 'Usage: mdclip [--dry-run] FILE.md'
+    o.on('--dry-run', 'Check and print the plain text; do not copy') { options[:dry_run] = true }
+  end
+  parser.parse!
+  abort(parser.banner) unless ARGV.size == 1
+
+  result = MdClip.convert(File.read(ARGV[0], encoding: 'UTF-8'))
+  if result.problems.any?
+    warn "Not copied. Problems:\n" + result.problems.map { |p| "  - #{p}" }.join("\n")
+    exit 1
+  end
+
+  items = result.html.scan('<li>').size
+  if options[:dry_run]
+    puts result.plain
+  else
+    MdClip.copy_to_clipboard(result.html, result.plain)
+    puts "Copied (rich text + plain), #{items} list items, all checks passed."
+  end
+  puts "Subject: #{result.subject}" if result.subject
+end
