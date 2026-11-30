@@ -49,6 +49,7 @@ end
  "conf/common/etc/.tryrc.json",
  "conf/common/etc/.vimrc",
  "conf/common/etc/.yarnrc",
+ "conf/common/etc/.zshenv",
  "conf/common/etc/.zshrc.end",
 
  "conf/common/.vim",
