@@ -301,6 +301,23 @@ if [ -d "$FIREUP_LOG_DIR" ]; then
   fi
 fi
 
+# Live logs (e.g. stdout.log) are written constantly so never hit the
+# 7-day mtime cutoff. Truncate in place any over 100M; fireup holds them
+# open, so rm would leave the space allocated.
+if [ -d "$FIREUP_LOG_DIR" ]; then
+  while IFS= read -r f; do
+    [ -z "$f" ] && continue
+    size_kb=$(du -sk "$f" 2>/dev/null | awk '{print $1}')
+    fu_kb=$((fu_kb + size_kb))
+    if [ "$dry_run" = true ]; then
+      echo -e "  ${CYAN}$(format_size "$size_kb")${RESET}\twould truncate $f"
+    else
+      : > "$f"
+      echo -e "  ${GREEN}truncated${RESET}\t$(format_size "$size_kb")\t$f"
+    fi
+  done < <(find "$FIREUP_LOG_DIR" -type f -size +100M 2>/dev/null)
+fi
+
 grand_total_kb=$((grand_total_kb + fu_kb))
 grand_total_files=$((grand_total_files + fu_files))
 
@@ -366,6 +383,28 @@ if [ -d "$PW_DIR" ]; then
     done < <(ls -d "$PW_DIR/${family}"-[0-9]* 2>/dev/null | sort -t- -k2,2n | sed '$d' | sed '$d')
   done
 fi
+
+# Codex: its auto-updater keeps every release it has installed (~300M
+# each). Keep the one `current` points at plus the newest previous one.
+# Uses readlink/find, not `ls`, which is aliased to add trailing slashes.
+for pkg in "$HOME/.codex/packages"/*/; do
+  rel_dir="${pkg}releases"
+  [ -d "$rel_dir" ] || continue
+  current=$(basename "$(readlink "${pkg}current" 2>/dev/null)" 2>/dev/null)
+  [ -n "$current" ] && [ -d "$rel_dir/$current" ] || continue
+  while IFS= read -r d; do
+    [ -z "$d" ] && continue
+    size_kb=$(du -sk "$d" 2>/dev/null | awk '{print $1}')
+    pm_kb=$((pm_kb + size_kb))
+    if [ "$dry_run" = true ]; then
+      echo -e "  ${CYAN}$(format_size "$size_kb")${RESET}\tcodex $(basename "$pkg") $(basename "$d")"
+    else
+      rm -rf "${d:?}"
+      echo -e "  ${GREEN}cleared${RESET}\t$(format_size "$size_kb")\tcodex $(basename "$pkg") $(basename "$d")"
+    fi
+  done < <(find "$rel_dir" -mindepth 1 -maxdepth 1 -type d ! -name "$current" -print0 2>/dev/null \
+            | xargs -0 stat -f '%m %N' 2>/dev/null | sort -rn | tail -n +2 | cut -d' ' -f2-)
+done
 
 # Commands that manage their own cleanup
 clean_cache_cmd "uv"           "uv cache clean"
