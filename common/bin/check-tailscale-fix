@@ -1,0 +1,37 @@
+#!/bin/bash
+# Daily check for a Homebrew Tailscale release containing the TS-2026-014..017 fixes
+# (https://tailscale.com/blog/tailscale-ssh-findings-fixes). Notifies when the fixed
+# version is available to install. Once it is installed, disables its own LaunchAgent.
+set -euo pipefail
+
+# launchd has a minimal PATH — add common tool locations
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+TARGET="1.104.4"
+LABEL="com.panozzaj.check-tailscale-fix"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+
+log() { echo "[check-tailscale-fix] $(date '+%Y-%m-%d %H:%M:%S') $*"; }
+# True if $1 >= $2 (version order)
+version_gte() { [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$2" ]; }
+notify() { terminal-notifier -title "Tailscale" -message "$1" -group "$LABEL" >/dev/null 2>&1 || true; }
+
+installed=$(tailscale version 2>/dev/null | head -1 || echo "unknown")
+
+if [ "$installed" != "unknown" ] && version_gte "$installed" "$TARGET"; then
+  log "Installed $installed >= $TARGET; fix applied, disabling $LABEL"
+  notify "Tailscale $installed installed (includes SSH fixes). Daily check disabled."
+  mv "$PLIST" "$PLIST.disabled"
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+  exit 0
+fi
+
+brew update --quiet >/dev/null 2>&1 || log "brew update failed; using cached formula data"
+available=$(brew info --json=v2 tailscale | python3 -c 'import json,sys; print(json.load(sys.stdin)["formulae"][0]["versions"]["stable"])')
+
+if version_gte "$available" "$TARGET"; then
+  log "Homebrew has $available (installed: $installed); notifying"
+  notify "Tailscale $available is available (installed: $installed). Run: brew upgrade tailscale && sudo launchctl kickstart -k system/com.tailscale.tailscaled"
+else
+  log "Homebrew has $available, need >= $TARGET (installed: $installed); waiting"
+fi
