@@ -41,7 +41,6 @@
         ignorecase = false
 [diff]
         renames = copies
-        noprefix = true
         colorMoved = default
 [difftool "sourcetree"]
         cmd = opendiff \"$LOCAL\" \"$REMOTE\"
@@ -60,7 +59,7 @@
         cmd = /Applications/SourceTree.app/Contents/Resources/opendiff-w.sh \"$LOCAL\" \"$REMOTE\" -ancestor \"$BASE\" -merge \"$MERGED\"
         trustExitCode = true
 [pull]
-        ff = only
+        rebase = true
 [push]
 	default = current
 [rerere]
@@ -98,6 +97,7 @@
     conflictstyle = zdiff3
 [rebase]
 	autosquash = true
+	autoStash = true
 [safe]
 	directory = /Users/anthony/Documents/dev/woven/code/apply-yourself
 [credential "https://git.heroku.com"]
